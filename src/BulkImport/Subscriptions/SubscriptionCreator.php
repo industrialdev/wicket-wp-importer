@@ -6,6 +6,7 @@ namespace WicketImporter\BulkImport\Subscriptions;
 
 use WicketImporter\BulkImport\MemberData;
 use WicketImporter\Services\Logger;
+use WicketImporter\Support\OrderAttribution;
 
 /**
  * Creates the WooCommerce Subscriptions for one cheque-renewal row: a membership
@@ -203,6 +204,13 @@ class SubscriptionCreator
         $batchLabel = method_exists($order, 'get_meta') ? (string) $order->get_meta('_batch_id') : '';
         if ($batchLabel !== '') {
             $sub->update_meta_data('_batch_id', $batchLabel);
+        }
+
+        // WWID-3150: same inheritance shape as _batch_id, so the subscription
+        // edit screen's attribution metabox carries the lockbox source too.
+        $sourceType = method_exists($order, 'get_meta') ? (string) $order->get_meta(OrderAttribution::META_KEY) : '';
+        if ($sourceType !== '') {
+            $sub->update_meta_data(OrderAttribution::META_KEY, $sourceType);
         }
 
         // Inherit the billing address so renewals can be charged.
