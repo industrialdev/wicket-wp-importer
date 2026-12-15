@@ -6,6 +6,7 @@ namespace WicketImporter\BulkImport\Subscriptions;
 
 use WicketImporter\BulkImport\MemberData;
 use WicketImporter\Services\Logger;
+use WicketImporter\Support\OrderAttribution;
 
 /**
  * Creates the On Hold WooCommerce order for one cheque-renewal row: the resolved
@@ -123,6 +124,11 @@ class OrderCreator
         if ($batchLabel !== null && $batchLabel !== '') {
             $order->update_meta_data('_batch_id', $batchLabel);
         }
+
+        // WWID-3150: order creation runs outside wp-admin, so core's admin
+        // attribution stamping never fires and the Origin column would read
+        // "Unknown". Unconditional: every OrderCreator order is a lockbox order.
+        OrderAttribution::stamp($order);
 
         // Line items: membership renewal + sections + late fees + discount
         // products (negative-priced). Returns the count added so a fully-empty
