@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- new releases inserted below this line -->
 
+## [1.0.73] - 2026-12-15
+
+### Added
+- **cheque:** stamp lockbox origin source type on imports (WWID-3150) (#18)
+
+
 ## [1.0.72] - 2026-11-23
 
 ### Maintenance
