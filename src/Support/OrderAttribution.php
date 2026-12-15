@@ -33,6 +33,11 @@ final class OrderAttribution
     /** The filter Woo consults to turn (source_type, source) into a label. */
     public const LABEL_FILTER = 'wc_order_attribution_origin_label';
 
+    /**
+     * Stamps the lockbox attribution source type meta on an order or subscription.
+     *
+     * @param object $order Order or subscription instance; no-ops if update_meta_data() is absent.
+     */
     public static function stamp(object $order): void
     {
         if (!method_exists($order, 'update_meta_data')) {
