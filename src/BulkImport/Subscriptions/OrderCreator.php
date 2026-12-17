@@ -108,20 +108,21 @@ class OrderCreator
         }
 
         /*
-         * A cheque number that already carries an order must never fund a second
-         * one. The On-Hold guard above only sees orders awaiting payment: a
-         * re-uploaded file after run 1 was reconciled passes it, and every member
-         * in the file gets billed twice (OBA reconciled the same cheque twice on
-         * 2026-12-14). Cross-run, so the lookup keys on order meta stamped below
-         * and spans all statuses. Check-then-create is not atomic across
-         * processes — same caveat as the On-Hold guard.
+         * A cheque number that already carries an order for this member must
+         * never fund a second one. The On-Hold guard above only sees orders
+         * awaiting payment, so a re-uploaded file after run 1 was reconciled
+         * passes it. Scoped to the member because one cheque number can
+         * legitimately fund rows for several members on a firm payment.
+         * Check-then-create is not atomic across processes; same caveat as
+         * the On-Hold guard.
          */
         $checkId = trim((string) ($data->row['check_id'] ?? ''));
-        if ($checkId !== '' && function_exists('wc_get_orders')) {
+        if ($checkId !== '' && $userId > 0 && function_exists('wc_get_orders')) {
             $existingChequeOrders = wc_get_orders([
-                'limit'      => 1,
-                'return'     => 'objects',
-                'meta_query' => [
+                'customer_id' => $userId,
+                'limit'       => 1,
+                'return'      => 'objects',
+                'meta_query'  => [
                     [
                         'key'   => '_wicket_import_check_id',
                         'value' => $checkId,
