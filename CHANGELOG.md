@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- new releases inserted below this line -->
 
+## [1.0.75] - 2026-12-28
+
+### Fixed
+- **cheque:** skip rows whose cheque number already has an order (WWID-3432) (#19)
+
+
 ## [1.0.74] - 2026-12-28
 
 ### Added
