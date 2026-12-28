@@ -24,6 +24,17 @@ class DbInstaller
         if ($installed_version !== WICKET_IMPORT_DB_VERSION) {
             self::createTables();
             self::retireOrphanUploadBatches();
+
+            // Only record the new version once the package tables really exist:
+            // if dbDelta failed (or a restore brought the option back without the
+            // tables), leaving the option stale makes the next request retry the
+            // migration instead of silently querying missing tables.
+            if (!self::packageTablesExist()) {
+                self::seedDefaultMappings();
+
+                return;
+            }
+
             update_option(self::DB_VERSION_OPTION, WICKET_IMPORT_DB_VERSION);
             // Backfill the session-expiry cron on upgrade so installs activated
             // before Task 38.3 land the schedule without a manual re-activation
@@ -80,6 +91,24 @@ class DbInstaller
                AND orphan.phase1_needs_review = 0
                AND newer.id IS NOT NULL"
         );
+    }
+
+    /**
+     * True when both package tables exist (the migration target).
+     */
+    private static function packageTablesExist(): bool
+    {
+        global $wpdb;
+
+        foreach (['wicket_import_packages', 'wicket_import_package_steps'] as $table) {
+            $full = $wpdb->prefix . $table;
+            $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($full)));
+            if (!$found) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

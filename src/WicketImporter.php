@@ -80,6 +80,17 @@ final class WicketImporter
      */
     public function plugin_setup(): void
     {
+        // Run the schema check BEFORE the dependency guard: DbInstaller only
+        // touches the database, and the cron callbacks (session expiry) run
+        // even when a sibling plugin is inactive, so a deploy must migrate
+        // regardless. It also runs on every request when the stored DB version
+        // lags the plugin's (REST-only and cron requests never reach wp-admin,
+        // so a fresh deploy would otherwise query missing tables).
+        $schemaDrift = get_option('wicket_import_db_version') !== WICKET_IMPORT_DB_VERSION;
+        if ($schemaDrift || is_admin() || (defined('WP_CLI') && WP_CLI)) {
+            BulkImport\Database\DbInstaller::checkSchemaVersion();
+        }
+
         // S4: guard runtime dependencies. The Requires Plugins header is enforced
         // at activation, not at runtime — deactivate wicket-wp-base-plugin or
         // wicket-wp-memberships and an unguarded call below (wicket_api_client /
@@ -88,15 +99,6 @@ final class WicketImporter
             add_action('admin_notices', [$this, 'renderMissingDependencyNotice']);
 
             return;
-        }
-
-        // Run the schema check on every request when the stored DB version
-        // lags the plugin's (REST-only and cron requests never reach wp-admin,
-        // so a fresh deploy would otherwise query missing tables). Keeps the
-        // admin/CLI path unchanged.
-        $schemaDrift = get_option('wicket_import_db_version') !== WICKET_IMPORT_DB_VERSION;
-        if ($schemaDrift || is_admin() || (defined('WP_CLI') && WP_CLI)) {
-            BulkImport\Database\DbInstaller::checkSchemaVersion();
         }
 
         // Core service instances

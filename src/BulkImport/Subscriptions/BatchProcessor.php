@@ -785,16 +785,26 @@ final class BatchProcessor
             return false; // AS absent: nothing pending, and tests drive chunks synchronously.
         }
 
-        $pending = \as_get_scheduled_actions([
-            'hook' => self::CHUNK_HOOK,
-            'status' => \ActionScheduler_Store::STATUS_PENDING,
-            'per_page' => 100,
-        ], 'OBJECT');
+        // Pending AND in-progress: a worker currently executing a chunk is just
+        // as much a live chain as a queued one, and kicking then would start a
+        // second concurrent chunk on the same rows.
+        $statuses = [
+            \ActionScheduler_Store::STATUS_PENDING,
+            \ActionScheduler_Store::STATUS_IN_PROGRESS,
+        ];
 
-        foreach ($pending as $action) {
-            $args = (array) $action->get_args();
-            if (in_array($sessionId, $args, true)) {
-                return true;
+        foreach ($statuses as $status) {
+            $actions = \as_get_scheduled_actions([
+                'hook' => self::CHUNK_HOOK,
+                'status' => $status,
+                'per_page' => 100,
+            ], 'OBJECT');
+
+            foreach ($actions as $action) {
+                $args = (array) $action->get_args();
+                if (in_array($sessionId, $args, true)) {
+                    return true;
+                }
             }
         }
 

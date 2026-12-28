@@ -57,8 +57,18 @@ final class UploadStager
         $columns = ColumnOrder::flowColumns($flow);
         if ($flow === Flows::MEMBER) {
             // Optional bundle-link header: accepted at parse time without
-            // changing the member template/export column set.
-            $columns[] = DefaultColumns::memberBundleLink();
+            // changing the member template/export column set. Skip when an
+            // extension already declared the column.
+            $hasBundleColumn = false;
+            foreach ($columns as $column) {
+                if ($column->key === 'membership_bundle_uuid') {
+                    $hasBundleColumn = true;
+                    break;
+                }
+            }
+            if (!$hasBundleColumn) {
+                $columns[] = DefaultColumns::memberBundleLink();
+            }
         }
 
         // Concurrency gate: reject with 409 until the prior session is cleared

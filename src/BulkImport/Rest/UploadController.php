@@ -1040,14 +1040,11 @@ final class UploadController
 
         $batchId = Plugin::get_instance()->BatchProcessor()->startChainOnUploadBatch($sessionId);
         if ($batchId === null) {
-            // A stalled batch whose rows are still claimed ('processing') cannot
-            // be re-armed: a chunk worker may own them, or the stale-claim
-            // reaper will settle them to needs_review on its next pass.
-            $message = Plugin::get_instance()->StagingTable()->isSessionRunning($sessionId)
-                ? __('The batch has rows still marked processing from an interrupted chunk. Wait for the stale-claim reaper or clear the batch from Import History.', 'wicket-wp-importer')
-                : __('The batch could not be resumed. Clear it from Import History and re-upload the CSV.', 'wicket-wp-importer');
-
-            return $this->error('kick_failed', $message, 409);
+            return $this->error(
+                'kick_failed',
+                __('The batch could not be resumed. Clear it from Import History and re-upload the CSV.', 'wicket-wp-importer'),
+                409
+            );
         }
 
         return new WP_REST_Response(['session_id' => $sessionId, 'batch_id' => $batchId, 'kicked' => true], 200);
