@@ -4,17 +4,17 @@ declare(strict_types=1);
 
 namespace WicketImporter\BulkImport\Rest;
 
+use WicketImporter\BulkImport\Flows;
+use WicketImporter\BulkImport\UploadStager;
 use WicketImporter\Support\ColumnOrder;
 use WicketImporter\Support\CsvExporter;
 use WicketImporter\Support\CsvStorage;
-use WicketImporter\Support\DefaultColumns;
 use WicketImporter\Support\Json;
 use WicketImporter\Support\ReviewSuggester;
 use WicketImporter\Support\SecuresRequests;
 use WicketImporter\ValueObjects\ColumnDefinition;
 use WicketImporter\ValueObjects\CsvRow;
 use WicketImporter\ValueObjects\ValidationResult;
-use WicketImporter\ValueObjects\ValidationSummary;
 use WicketImporter\WicketImporter as Plugin;
 use WP_Error;
 use WP_REST_Request;
@@ -26,7 +26,9 @@ use WP_REST_Response;
  *
  * All routes live under the wicket/v1 namespace and require manage_options.
  *
- *   POST   /import/upload                      Parse, validate, stage a CSV.
+ *   POST   /import/upload                      Parse, validate, stage a CSV (member, inline).
+ *   POST   /import/flow/upload                 Stage a CSV for flow member | org | bundle (chunked).
+ *   POST   /import/session/{id}/run-batch      Run a session chunked on Action Scheduler.
  *   POST   /import/cheque/upload             Parse, validate, stage a cheque CSV (cheque column contract).
  *   GET    /import/template                    Download CSV template (Task 8.3).
  *   GET    /import/session/{id}                Validation summary counts.
@@ -100,6 +102,20 @@ final class UploadController
         register_rest_route($namespace, '/import/cheque/upload', [
             'methods'             => 'POST',
             'callback'            => [$this, 'handleChequeUpload'],
+            'permission_callback' => $permission,
+        ]);
+
+        // Flow-generic upload + chunked run for the package-import flows
+        // (member | org | bundle). No inline cap; runs on Action Scheduler.
+        register_rest_route($namespace, '/import/flow/upload', [
+            'methods'             => 'POST',
+            'callback'            => [$this, 'handleFlowUpload'],
+            'permission_callback' => $permission,
+        ]);
+
+        register_rest_route($namespace, $sessionBase . '/run-batch', [
+            'methods'             => 'POST',
+            'callback'            => [$this, 'handleRunBatch'],
             'permission_callback' => $permission,
         ]);
 
@@ -178,7 +194,7 @@ final class UploadController
     }
 
     /**
-     * POST /import/upload — receive CSV, parse, validate, stage.
+     * POST /import/upload — receive CSV, parse, validate, stage (member flow).
      *
      * Returns session_id + row counts. HTTP 400 (parse/no file), 413 (size),
      * 415 (type). Size enforcement is delegated to FileParserService.
@@ -187,177 +203,142 @@ final class UploadController
      */
     public function handleUpload(WP_REST_Request $request)
     {
-        return $this->ingestUpload($request, $this->resolveColumns(), capAtInlineMax: true, flow: 'member');
+        return $this->stagedResponse($this->stager()->stage($request, Flows::MEMBER, capAtInlineMax: true));
     }
 
     /**
      * POST /import/cheque/upload — parse, validate, and stage a cheque CSV.
      *
-     * Same pipeline as the member upload (parse -> validate -> stage -> retain
-     * the source CSV), but shaped by the cheque column contract
+     * Same pipeline as the member upload, shaped by the cheque column contract
      * (wicket_import_cheque_columns; core defaults order_total + check_id, the
      * client adds its member identifier, e.g. OBA's bar_id). No inline row cap:
-     * the cheque flow processes on Action Scheduler (built for scale), so the
-     * inline 200-row ceiling does not apply.
+     * the cheque flow processes on Action Scheduler (built for scale).
      *
      * @return WP_REST_Response|WP_Error
      */
     public function handleChequeUpload(WP_REST_Request $request)
     {
-        return $this->ingestUpload($request, $this->resolveChequeColumns(), capAtInlineMax: false, flow: 'cheque');
+        return $this->stagedResponse($this->stager()->stage($request, Flows::CHEQUE, capAtInlineMax: false));
     }
 
     /**
-     * The shared upload staging pipeline (member + cheque uploads): active-session
-     * gate, file checks, parse, validate, stage, batches row, CSV retention.
+     * POST /import/flow/upload — stage a CSV for any package-import flow.
      *
-     * @param list<ColumnDefinition> $columns
+     * Body (multipart): `file` (CSV) + `flow` (member | org | bundle). No
+     * inline row cap: every flow staged here runs chunked on Action Scheduler
+     * via POST /import/session/{id}/run-batch. This is the upload the package
+     * runner and any large migration uses; /import/upload stays the legacy
+     * inline member route.
      *
      * @return WP_REST_Response|WP_Error
      */
-    private function ingestUpload(WP_REST_Request $request, array $columns, bool $capAtInlineMax, string $flow = 'member')
+    public function handleFlowUpload(WP_REST_Request $request)
     {
-        // Concurrency gate (plan DB-schema): the active-session check fires before
-        // each upload so two uploads can't interleave pending rows. Reject with 409
-        // until the prior session is cleared (DELETE /session/{id}) or finishes.
-        $activeSession = Plugin::get_instance()->StagingTable()->hasActiveSession();
-        if ($activeSession !== null) {
+        $flow = sanitize_key((string) $request->get_param('flow'));
+        if (!Flows::isPackageImportFlow($flow)) {
             return $this->error(
-                'import_session_active',
-                __('An import session is already in progress. Clear or complete it before starting a new upload.', 'wicket-wp-importer'),
-                409,
-                ['blocking_session_id' => $activeSession]
+                'import_unknown_flow',
+                __('Unknown import flow. Use member, org or bundle.', 'wicket-wp-importer'),
+                400
             );
         }
 
-        [$error, $parse, $path, $originalName] = $this->receiveCsv($request, $columns);
-        if ($error !== null) {
-            return $error;
-        }
-
-        $sessionId = '';
-
-        try {
-            $plugin = Plugin::get_instance();
-
-            // B18: reject an oversized file at UPLOAD, not at /run. Without this
-            // a large CSV stages fully then /run returns 413 forever, and the
-            // staged 'pending' rows keep hasActiveSession() true so every later
-            // upload is rejected with 409 until someone finds the DELETE endpoint.
-            // Inline/member path only: the cheque flow runs on Action Scheduler
-            // (built for scale), so it is not capped here.
-            if ($capAtInlineMax && count($parse->rows) > WICKET_IMPORT_INLINE_MAX_ROWS) {
-                return $this->error(
-                    'import_too_many_rows',
-                    sprintf(
-                        __('This file has %1$d rows; the importer accepts up to %2$d per batch. Split the file and upload again.', 'wicket-wp-importer'),
-                        count($parse->rows),
-                        WICKET_IMPORT_INLINE_MAX_ROWS
-                    ),
-                    413
-                );
-            }
-
-            $summary = $plugin->Validation()->validateBatch($parse->rows, $columns);
-
-            $sessionId = wp_generate_uuid4();
-            $plugin->StagingTable()->insertBatch(
-                $this->buildStagedRows($parse->rows, $summary),
-                $sessionId
-            );
-
-            // Record the run in the batches table so the Import History tab
-            // lists member imports (BatchProcessor owns the batches writer).
-            // import_flow tags the session's column contract (member vs
-            // cheque) so both /run routes can reject a cross-flow trigger
-            // (peer review 2026-08-21: ?flow= alone must never decide which
-            // engine a session feeds).
-            $plugin->BatchProcessor()->startRun($sessionId, $originalName, get_current_user_id(), $summary->total, $flow);
-
-            return new WP_REST_Response([
-                'session_id'     => $sessionId,
-                'total_rows'     => $summary->total,
-                'valid_count'    => $summary->validCount,
-                'flagged_count'  => count($summary->flagged),
-                'duplicate_count' => count($summary->duplicates),
-            ], 200);
-        } finally {
-            // Retain the original CSV: the staged rows cannot reconstruct it
-            // (the cheque spec ignores extra columns), so move it to durable,
-            // download-only storage keyed by session. A failed move is non-fatal.
-            if ($sessionId !== '' && $path !== '' && is_string($path) && file_exists($path) && !CsvStorage::store($path, $sessionId)) {
-                Plugin::get_instance()->Logger()->warning('Failed to retain the uploaded CSV for the session.', ['path' => $path, 'session_id' => $sessionId]);
-            }
-        }
+        return $this->stagedResponse($this->stager()->stage($request, $flow, capAtInlineMax: false, acceptBundleLink: true));
     }
 
     /**
-     * Shared file reception for CSV uploads: file param checks, PHP upload
-     * errors, extension gate (S1), wp_handle_upload, and parse. One security
-     * surface for every upload route (member, cheque).
+     * POST /import/session/{id}/run-batch — run a session chunked on Action Scheduler.
      *
-     * @param list<ColumnDefinition> $columns
+     * The chunked counterpart of POST /run for the member / org / bundle flows:
+     * starts the self-perpetuating chunk chain on the session's upload batch
+     * row and returns at once with the batch_id (poll GET /session/{id}/progress
+     * for state). The cheque flow is refused — it has its own reviewed
+     * pipeline (/import/cheque/session/{id}/run).
      *
-     * @return array{0: WP_REST_Response|null, 1: ParseResult|null, 2: string, 3: string}
-     *         [error response, parsed result, moved file path, original filename].
-     *         Exactly one of the first two is non-null.
+     * @return WP_REST_Response|WP_Error
      */
-    private function receiveCsv(WP_REST_Request $request, array $columns): array
+    public function handleRunBatch(WP_REST_Request $request)
     {
-        $file = $request->get_file_params()['file'] ?? null;
+        $sessionId = (string) ($request['id'] ?? '');
+        $plugin = Plugin::get_instance();
+        $staging = $plugin->StagingTable();
 
-        if (!is_array($file) || !isset($file['error'])) {
-            return [$this->error('import_no_file', __('No CSV file uploaded.', 'wicket-wp-importer'), 400), null, '', ''];
-        }
-
-        // PHP-level upload errors: size overruns -> 413, everything else -> 400.
-        if ($file['error'] !== UPLOAD_ERR_OK) {
-            if (in_array($file['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
-                return [$this->error('import_too_large', __('The uploaded file exceeds the maximum size.', 'wicket-wp-importer'), 413), null, '', ''];
-            }
-
-            return [$this->error('import_upload_failed', __('The upload failed.', 'wicket-wp-importer'), 400), null, '', ''];
-        }
-
-        // S1: gate the extension on the SUBMITTED name BEFORE wp_handle_upload
-        // moves the file into the web-accessible uploads dir. test_type stays
-        // false (CSV has no magic bytes: finfo returns text/plain, so WP's mime
-        // map would reject valid CSVs) — the extension is the only reliable
-        // signal, so check it before the file lands on disk, not after.
-        $originalName = (string) ($file['name'] ?? '');
-        if (strtolower((string) pathinfo($originalName, PATHINFO_EXTENSION)) !== 'csv') {
-            return [$this->error('import_bad_type', __('Only .csv files are accepted.', 'wicket-wp-importer'), 415), null, '', ''];
-        }
-
-        // wp_handle_upload lives in wp-admin/includes/file.php (not always loaded in REST).
-        if (!function_exists('wp_handle_upload')) {
-            require_once ABSPATH . 'wp-admin/includes/file.php';
-        }
-
-        $upload = wp_handle_upload($file, [
-            'test_form' => false,
-            'test_type' => false,
-        ]);
-
-        if (isset($upload['error'])) {
-            return [$this->error('import_upload_failed', $upload['error'], 400), null, '', ''];
-        }
-
-        $path = (string) ($upload['file'] ?? '');
-
-        $parse = Plugin::get_instance()->FileParser()->parseFile($path, $columns, $request->get_param('delimiter'));
-        if ($parse->hasError()) {
-            $error = $this->error(
-                $parse->hasSizeError() ? 'import_too_large' : 'import_parse_failed',
-                $parse->error ?? __('CSV parse failed.', 'wicket-wp-importer'),
-                $parse->hasSizeError() ? 413 : 400,
-                ['missing_headers' => $parse->missingHeaders]
+        $total = array_sum($staging->getValidationSummary($sessionId));
+        if ($total === 0) {
+            return $this->error(
+                'import_session_not_found',
+                __('No staged rows found for this session.', 'wicket-wp-importer'),
+                404
             );
-
-            return [$error, null, $path, $originalName];
         }
 
-        return [null, $parse, $path, $originalName];
+        $flowBatch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
+        $flow = (string) ($flowBatch['import_flow'] ?? Flows::MEMBER);
+        if (!Flows::isPackageImportFlow($flow)) {
+            return $this->error(
+                'import_wrong_flow',
+                __('This session is a cheque (lockbox) upload. Run it from the Cheque Review screen.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        // A session owned by an import package step is run through the package
+        // (run step / advance) so its dependencies and ordering are enforced.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'package_managed_session',
+                __('This session belongs to an import package step. Run it from the package (run step or advance).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        if ($staging->isSessionRunning($sessionId) || $plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
+            return $this->error(
+                'import_session_active',
+                __('A run for this session is already queued or in progress. Wait for it to finish before retrying.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        $batchId = $plugin->BatchProcessor()->startChainOnUploadBatch($sessionId);
+        if ($batchId === null) {
+            return $this->error(
+                'batch_run_unavailable',
+                __('No runnable upload batch exists for this session; it may have run already. Start from a fresh upload.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        return new WP_REST_Response([
+            'session_id' => $sessionId,
+            'batch_id'   => $batchId,
+            'flow'       => $flow,
+            'status'     => 'running',
+        ], 200);
+    }
+
+    /**
+     * The upload stager (owns the shared upload pipeline across every flow).
+     */
+    private function stager(): UploadStager
+    {
+        return new UploadStager(Plugin::get_instance()->Logger());
+    }
+
+    /**
+     * Shape a stager outcome into the REST response (or propagate its WP_Error).
+     *
+     * @param array<string,mixed>|WP_Error $result
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    private function stagedResponse(array|WP_Error $result)
+    {
+        if (is_wp_error($result)) {
+            return $result;
+        }
+
+        return new WP_REST_Response($result, 200);
     }
 
     /**
@@ -423,15 +404,51 @@ final class UploadController
         }
 
         // Flow guard (peer review 2026-08-21): the inline member pipeline must
-        // never run rows staged under the cheque column contract. The batch row
-        // tags the session at upload time; ?flow= on the admin screen is
-        // presentational only and cannot reach this decision.
+        // never run rows staged under another flow's column contract. The batch
+        // row tags the session at upload time; ?flow= on the admin screen is
+        // presentational only and cannot reach this decision. The org and
+        // bundle flows (and large member files) run chunked via /run-batch.
         $flowBatch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
-        if (($flowBatch['import_flow'] ?? 'member') === 'cheque') {
+        $flow = (string) ($flowBatch['import_flow'] ?? Flows::MEMBER);
+        if ($flow === Flows::CHEQUE) {
             return $this->error(
                 'import_wrong_flow',
                 __('This session is a cheque (lockbox) upload. Run it from the Cheque Review screen.', 'wicket-wp-importer'),
                 409
+            );
+        }
+        if ($flow !== Flows::MEMBER) {
+            return $this->error(
+                'import_wrong_flow',
+                __('This session is not a member upload. Run it with the chunked batch runner (/run-batch).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        // A package-owned session is run through the package (run step / advance)
+        // so its dependencies and ordering are enforced.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'package_managed_session',
+                __('This session belongs to an import package step. Run it from the package (run step or advance).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        // Inline cap pre-check BEFORE the conflict pre-pass: a session uploaded
+        // through the chunked path can be larger than the inline cap, and the
+        // cap error must not fail the batch (that would also block /run-batch).
+        // Point the caller at the chunked runner instead.
+        $importableCount = $staging->countImportableInSession($sessionId);
+        if ($importableCount > WICKET_IMPORT_INLINE_MAX_ROWS) {
+            return $this->error(
+                'import_too_many_rows',
+                sprintf(
+                    __('This session has %1$d importable rows; the inline run is capped at %2$d. Use the chunked batch runner (/run-batch) for this session.', 'wicket-wp-importer'),
+                    $importableCount,
+                    WICKET_IMPORT_INLINE_MAX_ROWS
+                ),
+                413
             );
         }
 
@@ -443,8 +460,10 @@ final class UploadController
         // the fast-fail layer that returns 409 before the request thread
         // spends time on runConflictCheck + a 0-row claim. Defends against
         // client double-click, JS fetch retry on slow response, and any
-        // session that crashed mid-run and left rows in 'processing'.
-        if ($staging->isSessionRunning($sessionId)) {
+        // session that crashed mid-run and left rows in 'processing'. A queued
+        // chunk chain (chunked run between chunks) also counts as in-flight:
+        // the inline loop would otherwise claim the same pending rows.
+        if ($staging->isSessionRunning($sessionId) || $plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
             return $this->error(
                 'import_session_active',
                 __('A previous run for this session is still in progress. Wait for it to finish or check the results screen before retrying.', 'wicket-wp-importer'),
@@ -515,6 +534,17 @@ final class UploadController
     {
         $sessionId = (string) ($request['id'] ?? '');
 
+        // A session owned by an open package step is cleared by removing the
+        // step first (DELETE /import/package/{id}/step/{step_id}), so the step
+        // cannot be left pointing at a wiped session.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'package_managed_session',
+                __('This session belongs to an import package step. Delete the package step first, then clear the session.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
         // WWID-2437 peer review: an abandoned re-clear FORCES the order
         // cleanup engine-side (that is its only job in the admin UI). A
         // machine-facing DELETE must not inherit that force silently: it
@@ -578,7 +608,9 @@ final class UploadController
         // user who selected "Cheque renewals" and downloaded "the template"
         // got the member columns and uploaded a file the cheque flow rejects.
         $type = isset($_GET['type']) ? sanitize_key(wp_unslash($_GET['type'])) : '';
-        $columns = $type === 'cheque' ? $this->resolveChequeColumns() : $this->resolveColumns();
+        $columns = in_array($type, Flows::all(), true) && $type !== Flows::MEMBER
+            ? ColumnOrder::flowColumns($type)
+            : $this->resolveColumns();
         $headers = [];
         foreach ($columns as $column) {
             $headers[] = $column->label !== '' ? $column->label : $column->key;
@@ -707,11 +739,12 @@ final class UploadController
     private function keysForSession(string $sessionId, array $rows): array
     {
         $flowBatch = Plugin::get_instance()->BatchProcessor()->getBatchBySession($sessionId);
-        if (($flowBatch['import_flow'] ?? 'member') !== 'cheque') {
+        $flow = (string) ($flowBatch['import_flow'] ?? Flows::MEMBER);
+        if ($flow === Flows::MEMBER) {
             return ColumnOrder::forRows($rows);
         }
 
-        return ColumnOrder::forRows($rows, $this->resolveChequeColumns(), false);
+        return ColumnOrder::forRows($rows, ColumnOrder::flowColumns($flow), false);
     }
 
     /**
@@ -858,7 +891,7 @@ final class UploadController
         // used to start a SECOND batch row for the same session, which made
         // the Clear/Abandon buttons act on ambiguous rows. Same guard as the
         // member /run endpoint above.
-        if ($staging->isSessionRunning($sessionId)) {
+        if ($staging->isSessionRunning($sessionId) || $plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
             return $this->error(
                 'import_session_active',
                 __('A previous run for this session is still in progress. Wait for it to finish or check the results screen before retrying.', 'wicket-wp-importer'),
@@ -981,6 +1014,17 @@ final class UploadController
             );
         }
 
+        // A session owned by an open package step is resumed by the package
+        // runner (advance/run), never by a manual kick: kicking an uploaded
+        // but not-started package session would bypass its step dependencies.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'kick_package_managed',
+                __('This session belongs to an import package step. Resume it from the package (advance or run step).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
         // Refuse when a chunk action is already queued: a second kick (two
         // tabs, a retried fetch) would schedule a second concurrent chain and
         // break claimChunk's single-runner assumption. The stall signal is
@@ -1042,51 +1086,6 @@ final class UploadController
             'batch_id' => $batchId,
             'status' => 'phase2_running',
         ], 200);
-    }
-
-    /**
-     * Resolve the cheque-flow column set. Generic lockbox fields (order_total,
-     * check_id) live in core; a client adds its member identifier (OBA: bar_id)
-     * via the wicket_import_cheque_columns filter. NOT merged with the identity
-     * columns: the cheque flow resolves the customer via
-     * wicket_import_resolve_order_customer, not from first_name/email.
-     *
-     * @return list<ColumnDefinition>
-     */
-    private function resolveChequeColumns(): array
-    {
-        /** @var list<ColumnDefinition> $columns */
-        $columns = apply_filters('wicket_import_cheque_columns', DefaultColumns::cheque(), ['context' => 'cheque']);
-
-        return is_array($columns) ? $columns : [];
-    }
-
-    /**
-     * Map parsed rows + their validation results into staging-table row arrays.
-     *
-     * The authoritative per-row state lives in ValidationSummary::$results
-     * (per the Task 5 audit), not in the derived $flagged/$duplicates buckets.
-     *
-     * @param list<CsvRow> $rows
-     */
-    private function buildStagedRows(array $rows, ValidationSummary $summary): array
-    {
-        $staged = [];
-
-        foreach ($rows as $csvRow) {
-            $result = $summary->resultFor($csvRow->rowIndex);
-
-            $staged[] = [
-                'row_index'           => $csvRow->rowIndex,
-                'raw_data'            => $csvRow->data,
-                'validation_status'   => $result?->status ?? ValidationResult::STATUS_VALID,
-                'validation_message'  => $result?->message,
-                'flagged_fields'      => $result?->flaggedFields ?? [],
-                'import_status'       => 'pending',
-            ];
-        }
-
-        return $staged;
     }
 
     /**
@@ -1179,7 +1178,7 @@ final class UploadController
          */
         $extColumns = apply_filters('wicket_import_confirmation_columns', []);
         $extColumns = is_array($extColumns) ? $extColumns : [];
-        $extColumns = array_values(array_filter($extColumns, static fn ($col) => is_array($col) && ! empty($col['label'])));
+        $extColumns = array_values(array_filter($extColumns, static fn ($col) => is_array($col) && !empty($col['label'])));
 
         $headers = array_merge(
             ['Line'],

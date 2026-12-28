@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WicketImporter\BulkImport\Subscriptions;
 
 use WicketImporter\BulkImport\Database\ImportStagingTable;
+use WicketImporter\BulkImport\Flows;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\CsvStorage;
 use WicketImporter\Support\Json;
@@ -57,6 +58,23 @@ final class BatchProcessor
     ) {}
 
     /**
+     * Per-flow RowProcessors registered at plugin setup. A batch's
+     * import_flow picks its processor; the constructor-injected one is the
+     * default (the cheque flow, and the fallback when a flow has none).
+     *
+     * @var array<string,RowProcessor>
+     */
+    private array $flowProcessors = [];
+
+    /**
+     * Register the RowProcessor that owns one flow's per-row work.
+     */
+    public function registerRowProcessor(string $flow, RowProcessor $processor): void
+    {
+        $this->flowProcessors[$flow] = $processor;
+    }
+
+    /**
      * Extra chunks allowed beyond the expected chunk count before the
      * self-perpetuating chain is aborted (22.3). Guards against a runaway
      * loop where rows never reach a terminal status.
@@ -101,7 +119,7 @@ final class BatchProcessor
             $totalRows,
             \current_time('mysql', true),
             \current_time('Ymd-Hi'),
-            $flow === 'cheque' ? 'cheque' : 'member'
+            in_array($flow, Flows::all(), true) ? $flow : Flows::MEMBER
         ));
 
         $this->logger?->info('Batch run started.', [
@@ -463,9 +481,119 @@ final class BatchProcessor
             return null;
         }
 
+        // Single-chain guard: never schedule a second chain for a session that
+        // already has a chunk queued. The caller-owned isSessionRunning check
+        // is deliberately NOT here: the kick route must be able to re-arm a
+        // stalled batch that still has rows marked processing (the recovery
+        // path the chunk loop re-processes); run routes check it themselves.
+        if ($this->hasPendingChunk($sessionId)) {
+            return null;
+        }
+
         $this->scheduleNextChunk($batchId, $sessionId, 1);
 
         return $batchId;
+    }
+
+    /**
+     * Re-open a FAILED batch whose rows are still pending so the chunk chain
+     * can be re-armed (package step retry). Only a failed batch with importable
+     * rows left is re-openable; a batch that already completed, or one whose
+     * rows are all terminal, is not. Returns the batch_id, or null.
+     */
+    public function reopenFailedBatch(string $sessionId): ?string
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        if ($batch === null || (string) ($batch['status'] ?? '') !== 'failed') {
+            return null;
+        }
+
+        $batchId = (string) ($batch['batch_id'] ?? '');
+        if ($batchId === '') {
+            return null;
+        }
+
+        if ((new ImportStagingTable())->countImportableInSession($sessionId) === 0) {
+            return null;
+        }
+
+        $wpdb->update(
+            $wpdb->prefix . self::TABLE,
+            ['status' => 'running', 'finished_at' => null],
+            ['batch_id' => $batchId],
+            ['%s', '%s'],
+            ['%s']
+        );
+
+        return $batchId;
+    }
+
+    /**
+     * Re-open a COMPLETED or FAILED batch so a package step can retry its
+     * failed rows (rate-limit casualties). The caller resets the failed rows to
+     * pending first; returns the batch_id when importable rows exist and the
+     * batch is in a retryable terminal state, null otherwise.
+     */
+    public function reopenForRetry(string $sessionId): ?string
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        if ($batch === null) {
+            return null;
+        }
+
+        $status = (string) ($batch['status'] ?? '');
+        if (!in_array($status, ['completed', 'failed'], true)) {
+            return null;
+        }
+
+        $batchId = (string) ($batch['batch_id'] ?? '');
+        if ($batchId === '') {
+            return null;
+        }
+
+        if ((new ImportStagingTable())->countImportableInSession($sessionId) === 0) {
+            return null;
+        }
+
+        $wpdb->update(
+            $wpdb->prefix . self::TABLE,
+            ['status' => 'running', 'finished_at' => null],
+            ['batch_id' => $batchId],
+            ['%s', '%s'],
+            ['%s']
+        );
+
+        return $batchId;
+    }
+
+    /**
+     * Undo a reopenFailedBatch() when the chain could not be re-armed (another
+     * caller raced us). Only touches a batch that is currently 'running' with
+     * no queued chunk, so it can never clobber a live chain.
+     */
+    public function rollbackReopenedBatch(string $sessionId): void
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        if ($batch === null || (string) ($batch['status'] ?? '') !== 'running') {
+            return;
+        }
+        if ($this->hasPendingChunk($sessionId)) {
+            return;
+        }
+
+        $wpdb->update(
+            $wpdb->prefix . self::TABLE,
+            ['status' => 'failed', 'finished_at' => \current_time('mysql', true)],
+            ['batch_id' => (string) $batch['batch_id']],
+            ['%s', '%s'],
+            ['%s']
+        );
     }
 
     /**
@@ -697,16 +825,26 @@ final class BatchProcessor
             return false; // AS absent: nothing pending, and tests drive chunks synchronously.
         }
 
-        $pending = \as_get_scheduled_actions([
-            'hook' => self::CHUNK_HOOK,
-            'status' => \ActionScheduler_Store::STATUS_PENDING,
-            'per_page' => 100,
-        ], 'OBJECT');
+        // Pending AND in-progress: a worker currently executing a chunk is just
+        // as much a live chain as a queued one, and kicking then would start a
+        // second concurrent chunk on the same rows.
+        $statuses = [
+            \ActionScheduler_Store::STATUS_PENDING,
+            \ActionScheduler_Store::STATUS_RUNNING,
+        ];
 
-        foreach ($pending as $action) {
-            $args = (array) $action->get_args();
-            if (in_array($sessionId, $args, true)) {
-                return true;
+        foreach ($statuses as $status) {
+            $actions = \as_get_scheduled_actions([
+                'hook' => self::CHUNK_HOOK,
+                'status' => $status,
+                'per_page' => 100,
+            ], 'OBJECT');
+
+            foreach ($actions as $action) {
+                $args = (array) $action->get_args();
+                if (in_array($sessionId, $args, true)) {
+                    return true;
+                }
             }
         }
 
@@ -737,10 +875,20 @@ final class BatchProcessor
 
         $staging = new ImportStagingTable();
         $chunkSize = (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
-        $claimed = $staging->claimChunk($sessionId, $chunkSize);
+
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
-        $batchLabel = (string) (($this->getBatchBySession($sessionId) ?: [])['batch_label'] ?? '');
+        // Read BEFORE claiming so a failed read cannot strand claimed rows, and
+        // keep the legacy default (cheque) when the row or its flow is absent
+        // (pre-flow rows and synchronous test stubs): the chunk engine was
+        // cheque-only before the other flows were added.
+        $batch = $this->getBatchBySession($sessionId) ?: [];
+        $batchLabel = (string) ($batch['batch_label'] ?? '');
+        $flow = isset($batch['import_flow']) && $batch['import_flow'] !== ''
+            ? (string) $batch['import_flow']
+            : Flows::CHEQUE;
+
+        $claimed = $staging->claimChunk($sessionId, $chunkSize);
 
         if ($claimed === false) {
             $this->logger?->error('claimChunk reported a DB error; failing the batch closed.', [
@@ -752,10 +900,10 @@ final class BatchProcessor
         }
 
         if ($claimed === 0) {
-            // No importable rows remain: Phase 1 is done. Land the batch in
-            // pending_review so the Review UI arms the Phase 2 gate. The inline
-            // member path keeps 'completed' (finishRunBySession); this is the
-            // cheque/AS path only.
+            // No importable rows remain: Phase 1 is done. The cheque flow lands
+            // the batch in pending_review so the Review UI arms the Phase 2
+            // gate; every other flow (member / org / bundle) has no review
+            // gate and lands completed, like the inline member path.
             //
             // WWID-2437 guard: a clear/abandon that raced this already-scheduled
             // chunk finalized the batch ('cleared'/'abandoned'). The chunk must
@@ -765,17 +913,26 @@ final class BatchProcessor
                 return;
             }
 
+            // Tally first, then the cheque extras: preserves the pre-existing
+            // evaluation order (tally -> conflicting_roles queries).
+            $tallyStats = $this->tally($sessionId, $staging);
+            $extra = ['phase1_completed_at' => \current_time('mysql', true)];
+            $finalStatus = 'completed';
+
             // WWID-2629: Phase 1 is the last automated moment a membership is
             // touched, so surface posts left without an MDP external_id here —
             // otherwise the collision/failed flags only show up in wc-logs when
             // someone greps for them, and the MDP shows no "Managed Externally"
-            // link with no signal at all.
+            // link with no signal at all. Runs for every flow (the new export
+            // flows write memberships too).
             $this->logExternalIdFlagSummary();
 
-            $this->finishRun($batchId, 'pending_review', $this->tally($sessionId, $staging), [
-                'phase1_completed_at' => \current_time('mysql', true),
-                'conflicting_roles' => $this->conflictingRolesJson($sessionId, $staging),
-            ]);
+            if ($flow === Flows::CHEQUE) {
+                $finalStatus = 'pending_review';
+                $extra['conflicting_roles'] = $this->conflictingRolesJson($sessionId, $staging);
+            }
+
+            $this->finishRun($batchId, $finalStatus, $tallyStats, $extra);
 
             return;
         }
@@ -787,7 +944,7 @@ final class BatchProcessor
                 // adapters can stamp _batch_id on orders/subscriptions without
                 // widening the generic RowProcessor interface.
                 $row['_batch_label'] = $batchLabel;
-                $result = $this->processRow($row);
+                $result = $this->processRow($row, $flow);
                 $staging->updateImportResult($stagingId, $result->status, $result->message);
                 if ($result->orderId !== null) {
                     $staging->updateOrderId($stagingId, $result->orderId);
@@ -810,20 +967,22 @@ final class BatchProcessor
     }
 
     /**
-     * Delegate one row to the injected RowProcessor. Returns the RowProcessor's
-     * outcome (status + optional order_id + message) for processChunk to apply.
-     * With no RowProcessor configured the row fails closed (the engine was
-     * constructed without an adapter).
+     * Delegate one row to the RowProcessor registered for the batch's flow
+     * (falling back to the constructor-injected default). Returns the
+     * processor's outcome (status + optional order_id + message) for
+     * processChunk to apply. With no processor configured the row fails closed
+     * (the engine was constructed without an adapter).
      *
      * @param array<string,mixed> $row Staged row.
      */
-    private function processRow(array $row): RowResult
+    private function processRow(array $row, string $flow = Flows::MEMBER): RowResult
     {
-        if ($this->rowProcessor === null) {
+        $processor = $this->flowProcessors[$flow] ?? $this->rowProcessor;
+        if ($processor === null) {
             return RowResult::failed('No row processor configured for this batch.');
         }
 
-        return $this->rowProcessor->process($row);
+        return $processor->process($row);
     }
 
     /**

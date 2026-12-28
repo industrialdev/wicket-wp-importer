@@ -80,6 +80,17 @@ final class WicketImporter
      */
     public function plugin_setup(): void
     {
+        // Run the schema check BEFORE the dependency guard: DbInstaller only
+        // touches the database, and the cron callbacks (session expiry) run
+        // even when a sibling plugin is inactive, so a deploy must migrate
+        // regardless. It also runs on every request when the stored DB version
+        // lags the plugin's (REST-only and cron requests never reach wp-admin,
+        // so a fresh deploy would otherwise query missing tables).
+        $schemaDrift = get_option('wicket_import_db_version') !== WICKET_IMPORT_DB_VERSION;
+        if ($schemaDrift || is_admin() || (defined('WP_CLI') && WP_CLI)) {
+            BulkImport\Database\DbInstaller::checkSchemaVersion();
+        }
+
         // S4: guard runtime dependencies. The Requires Plugins header is enforced
         // at activation, not at runtime — deactivate wicket-wp-base-plugin or
         // wicket-wp-memberships and an unguarded call below (wicket_api_client /
@@ -88,10 +99,6 @@ final class WicketImporter
             add_action('admin_notices', [$this, 'renderMissingDependencyNotice']);
 
             return;
-        }
-
-        if (is_admin() || (defined('WP_CLI') && WP_CLI)) {
-            BulkImport\Database\DbInstaller::checkSchemaVersion();
         }
 
         // Core service instances
@@ -105,6 +112,15 @@ final class WicketImporter
             $logger
         );
         $batchProcessor = new BulkImport\Subscriptions\BatchProcessor($chequeRowProcessor, $logger);
+        $pipeline = new BulkImport\ImportPipeline($logger, $person_resolver);
+
+        // Flow dispatch for the chunked engine: the cheque processor stays the
+        // constructor default; the member / org / bundle flows plug in here so
+        // a batch's import_flow picks its RowProcessor.
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::MEMBER, new BulkImport\Flows\MemberRowProcessor($pipeline));
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::INDIVIDUAL, new BulkImport\Flows\IndividualRowProcessor($logger));
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::ORG, new BulkImport\Flows\OrgRowProcessor($logger));
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::BUNDLE, new BulkImport\Flows\BundleRowProcessor($logger));
 
         $this->instances = [
             'Logger'         => $logger,
@@ -115,7 +131,7 @@ final class WicketImporter
             'ImportAdapter'  => new BulkImport\ImportAdapter(),
             'MdpClient'      => $mdp_client,
             'PersonResolver' => $person_resolver,
-            'Pipeline'       => new BulkImport\ImportPipeline($logger, $person_resolver),
+            'Pipeline'       => $pipeline,
             'BatchProcessor' => $batchProcessor,
         ];
 
@@ -123,6 +139,7 @@ final class WicketImporter
         new Admin\ImportAdminPage();
         new Assets();
         new BulkImport\Rest\UploadController();
+        new BulkImport\Rest\PackageController();
         new Mapping\MappingSettings();
 
         // Phase 4: Lockbox answers the bundle-renewal filters fired by

@@ -7,6 +7,7 @@ namespace WicketImporter\BulkImport;
 use Wicket_Memberships\Membership_Controller;
 use Wicket_Memberships\Membership_Tier;
 use Wicket_Memberships\Utilities;
+use WicketImporter\BulkImport\Flows\MembershipRowSupport;
 use WicketImporter\WicketImporter as Plugin;
 
 /**
@@ -72,6 +73,23 @@ final class ImportAdapter
         $user_id = $this->resolveUserId($data);
         if (!$user_id) {
             return MembershipResult::failed(sprintf('Could not resolve WP user for person %s.', $data->personUuid));
+        }
+
+        // Bundle-member path: a row carrying a Membership_Bundle_UUID creates
+        // the membership THROUGH its bundle (bundle dates/status, bundle
+        // subscription line item), never as a standalone record. Mirrors
+        // Import_Controller::create_bundle_member(). Requires the bundle flow
+        // to have run first (the bundle post must exist).
+        if (trim((string) ($data->row['membership_bundle_uuid'] ?? '')) !== '') {
+            return MembershipRowSupport::createBundleMember(
+                (int) $user_id,
+                $data->tierPostId,
+                trim((string) $data->row['membership_bundle_uuid']),
+                $data->person,
+                $data->row,
+                $data->stagingId,
+                Plugin::get_instance()->Logger()
+            );
         }
 
         // Resolve the start ONCE and feed the same value to both the MDP assign

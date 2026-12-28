@@ -487,6 +487,46 @@ class ImportStagingTable
         );
     }
 
+    /**
+     * Reset a session's FAILED rows back to pending so a chunk run retries
+     * them (rate-limit casualties, transient MDP errors). Only 'failed' rows
+     * are retried: needs_review and email_conflict are human decisions and
+     * stay excluded from automatic re-runs.
+     *
+     * @return int Rows reset.
+     */
+    public function resetFailedForRetry(string $session_id): int
+    {
+        global $wpdb;
+
+        $affected = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->table_name} SET import_status = 'pending', import_message = NULL, processing_claimed_at = NULL, processed_at = NULL WHERE session_id = %s AND import_status = 'failed'",
+                $session_id
+            )
+        );
+
+        return is_int($affected) ? $affected : 0;
+    }
+
+    /**
+     * Release a session whose package step was removed: pending and processing
+     * rows expire in place (audit rows are kept) so the session stops blocking
+     * the upload gate, the running-session guard and the TTL reaper.
+     */
+    public function releaseSession(string $session_id): void
+    {
+        global $wpdb;
+
+        $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->table_name} SET import_status = 'expired', import_message = %s, processing_claimed_at = NULL WHERE session_id = %s AND import_status IN ('pending','processing')",
+                'Session released (package step removed)',
+                $session_id
+            )
+        );
+    }
+
     public function deleteSession(string $session_id): void
     {
         global $wpdb;
@@ -659,11 +699,42 @@ class ImportStagingTable
     {
         global $wpdb;
         // 'pending'/'session_id' are literals (no user input), so no prepare needed.
-        $session_id = $wpdb->get_var(
-            "SELECT session_id FROM {$this->table_name} WHERE import_status = 'pending' AND validation_status IN ('valid', 'warning') LIMIT 1"
-        );
+        // Sessions owned by an open package step are excluded: package steps are
+        // staged up front and serialized by the package runner, so they must not
+        // block the manual upload routes (and vice versa the manual gate must not
+        // hide them).
+        $baseSql = "SELECT session_id FROM {$this->table_name} WHERE import_status = 'pending' AND validation_status IN ('valid', 'warning')";
+        $hasErrorChannel = isset($wpdb->last_error);
+        if ($hasErrorChannel) {
+            $wpdb->last_error = '';
+        }
+        $session_id = $wpdb->get_var($baseSql . $this->notPackageOwnedSql('session_id') . ' LIMIT 1');
+
+        // Fail-safe: if the package subquery errored (missing package table on
+        // a broken migration, or a collation mismatch between old and new
+        // tables), fall back to the pre-package query so the upload gate does
+        // not silently fail open.
+        if ($hasErrorChannel && $wpdb->last_error !== '') {
+            $wpdb->last_error = '';
+            $session_id = $wpdb->get_var($baseSql . ' LIMIT 1');
+        }
 
         return (is_string($session_id) && $session_id !== '') ? $session_id : null;
+    }
+
+    /**
+     * SQL fragment excluding sessions referenced by an open package step
+     * (pending, running or failed-with-rows-to-retry). The package tables are
+     * created by the DB migration, which plugin_setup runs before any request
+     * reaches staging queries (admin, CLI, REST or cron). Values are literals;
+     * no user input.
+     */
+    private function notPackageOwnedSql(string $column): string
+    {
+        global $wpdb;
+        $stepsTable = $wpdb->prefix . 'wicket_import_package_steps';
+
+        return " AND {$column} NOT IN (SELECT session_id FROM {$stepsTable} WHERE session_id IS NOT NULL AND status IN ('pending','running','failed'))";
     }
 
     /**
@@ -694,14 +765,35 @@ class ImportStagingTable
         global $wpdb;
         $ttlHours = max(1, $ttlHours);
 
+        // Rows owned by an open package step never expire: a package may be
+        // staged well before its steps run, and expiring its rows would make a
+        // later run silently import nothing.
+        $hasErrorChannel = isset($wpdb->last_error);
+        if ($hasErrorChannel) {
+            $wpdb->last_error = '';
+        }
         $affected = $wpdb->query(
             $wpdb->prepare(
-                "UPDATE {$this->table_name} SET import_status = 'expired', import_message = %s, processed_at = %s WHERE import_status = 'pending' AND created_at < %s",
+                "UPDATE {$this->table_name} SET import_status = 'expired', import_message = %s, processed_at = %s WHERE import_status = 'pending' AND created_at < %s" . $this->notPackageOwnedSql('session_id'),
                 sprintf('Session expired (auto, >%dh inactive)', $ttlHours),
                 $this->utcNowMysql(),
                 $this->staleCutoffUtc($ttlHours)
             )
         );
+
+        // Fail-safe on a subquery error (missing package table / collation
+        // mismatch): retry the pre-package query so expiry keeps working.
+        if ($hasErrorChannel && $wpdb->last_error !== '') {
+            $wpdb->last_error = '';
+            $affected = $wpdb->query(
+                $wpdb->prepare(
+                    "UPDATE {$this->table_name} SET import_status = 'expired', import_message = %s, processed_at = %s WHERE import_status = 'pending' AND created_at < %s",
+                    sprintf('Session expired (auto, >%dh inactive)', $ttlHours),
+                    $this->utcNowMysql(),
+                    $this->staleCutoffUtc($ttlHours)
+                )
+            );
+        }
 
         return is_int($affected) ? $affected : 0;
     }

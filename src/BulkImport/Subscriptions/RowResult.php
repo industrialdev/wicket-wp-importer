@@ -18,8 +18,12 @@ namespace WicketImporter\BulkImport\Subscriptions;
 final class RowResult
 {
     public const STATUS_IMPORTED = 'imported';
+    public const STATUS_UPDATED = 'updated';
+    public const STATUS_SKIPPED = 'skipped';
     public const STATUS_FAILED = 'failed';
     public const STATUS_NEEDS_REVIEW = 'needs_review';
+    public const STATUS_EMAIL_CONFLICT = 'email_conflict';
+    public const STATUS_SKIPPED_ACTIVE_MEMBERSHIP = 'skipped_active_membership';
 
     /**
      * @param string        $status
@@ -42,6 +46,23 @@ final class RowResult
     public static function failed(string $message): self
     {
         return new self(self::STATUS_FAILED, null, $message);
+    }
+
+    public static function skipped(string $message): self
+    {
+        return new self(self::STATUS_SKIPPED, null, $message);
+    }
+
+    /**
+     * Any terminal staging status that has no dedicated factory (member-flow
+     * outcomes such as updated / email_conflict / skipped_active_membership,
+     * or a flow-specific one). BatchProcessor writes `status` straight onto
+     * the staged row, so the vocabulary is the staging table's, not this
+     * class's.
+     */
+    public static function withStatus(string $status, ?string $message = null): self
+    {
+        return new self($status, null, $message);
     }
 
     public static function needsReview(string $message, int $orderId, ?array $subscriptionIds = null): self
