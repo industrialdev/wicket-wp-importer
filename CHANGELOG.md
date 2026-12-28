@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- new releases inserted below this line -->
 
+## [1.0.74] - 2026-12-28
+
+### Added
+- **importer:** import packages, org/individual/bundle flows, chunked member runs (#20)
+
+
 ## [1.0.73] - 2026-12-15
 
 ### Added
