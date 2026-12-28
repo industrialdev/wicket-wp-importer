@@ -36,6 +36,12 @@ final class PackageRepository
      */
     private function ensureSchema(): void
     {
+        // Outside WordPress (unit tests, plain CLI) the option API is absent;
+        // skip the self-heal rather than fatal.
+        if (!function_exists('get_option') || !function_exists('update_option')) {
+            return;
+        }
+
         if (get_option('wicket_import_db_version') === WICKET_IMPORT_DB_VERSION) {
             return;
         }
@@ -53,7 +59,9 @@ final class PackageRepository
     {
         global $wpdb;
 
-        return (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($this->stepsTable)));
+        $like = method_exists($wpdb, 'esc_like') ? $wpdb->esc_like($this->stepsTable) : $this->stepsTable;
+
+        return (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $like));
     }
 
     /**

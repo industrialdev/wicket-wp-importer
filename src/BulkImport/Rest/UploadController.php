@@ -243,7 +243,7 @@ final class UploadController
             );
         }
 
-        return $this->stagedResponse($this->stager()->stage($request, $flow, capAtInlineMax: false));
+        return $this->stagedResponse($this->stager()->stage($request, $flow, capAtInlineMax: false, acceptBundleLink: true));
     }
 
     /**

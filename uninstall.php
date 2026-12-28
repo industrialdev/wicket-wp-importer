@@ -13,6 +13,8 @@ global $wpdb;
 // Drop the staging + batches tables.
 $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_staged_records");
 $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_batches");
+$wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_package_steps");
+$wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_packages");
 
 // Remove options.
 delete_option('wicket_import_db_version');

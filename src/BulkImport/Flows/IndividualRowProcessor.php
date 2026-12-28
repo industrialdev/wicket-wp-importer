@@ -97,8 +97,20 @@ final class IndividualRowProcessor implements RowProcessor
 
         // Bundle member path: create the membership through its bundle so it
         // gets the bundle's dates/status and the bundle subscription line item.
+        // The row's explicit starts_at (when present and parseable) anchors the
+        // membership, matching the explicit dates of the export contract.
         $bundleUuid = trim((string) ($data['membership_bundle_uuid'] ?? ''));
         if ($bundleUuid !== '') {
+            $bundleStartOverride = null;
+            $rawStart = trim((string) ($data['starts_at'] ?? ''));
+            if ($rawStart !== '') {
+                try {
+                    $bundleStartOverride = Utilities::get_mdp_day_start($rawStart)->format('c');
+                } catch (\Throwable $e) {
+                    return RowResult::failed(sprintf('Invalid starts_at: %s', $e->getMessage()));
+                }
+            }
+
             $bundleResult = MembershipRowSupport::createBundleMember(
                 (int) $user->ID,
                 (int) $tierPostId,
@@ -106,7 +118,9 @@ final class IndividualRowProcessor implements RowProcessor
                 $person,
                 $data,
                 $stagingId,
-                $this->logger
+                $this->logger,
+                'individual',
+                $bundleStartOverride
             );
 
             if ($bundleResult->isSkipped()) {
@@ -122,7 +136,7 @@ final class IndividualRowProcessor implements RowProcessor
             return RowResult::imported(null, sprintf(
                 'Individual Membership created through bundle: Membership post#%d, Wicket UUID#%s',
                 $membershipId,
-                $wicketUuid
+                (string) ($bundleResult->wicketUuid ?: $wicketUuid)
             ));
         }
 
@@ -249,7 +263,9 @@ final class IndividualRowProcessor implements RowProcessor
             ]);
         }
 
-        $this->fireSafe('wicket_import_post_membership_create', [
+        // Flow-scoped post-create hook: the member hook is reserved for the
+        // member flow so member-only client listeners never run for export rows.
+        $this->fireSafe('wicket_import_post_individual_membership_create', [
             $membershipId,
             $person,
             $data,

@@ -23,12 +23,16 @@ use WP_REST_Response;
  *   POST   /import/package                                    Create a package.
  *   GET    /import/packages                                   List packages (recent first).
  *   GET    /import/package/{id}                               Package with steps + progress.
- *   DELETE /import/package/{id}                               Delete package + step rows.
+ *   POST   /import/package/{id}                               Update name / metadata.
+ *   DELETE /import/package/{id}                               Delete package + step rows (releases sessions).
  *   POST   /import/package/{id}/step                          Add a step (multipart CSV for import flows).
  *   DELETE /import/package/{id}/step/{step_id}                Remove a step.
+ *   POST   /import/package/{id}/step/{step_id}/replace        Replace an import step's CSV (keeps ID/order).
  *   POST   /import/package/{id}/step/{step_id}/run            Run one step (dependency-checked).
+ *   POST   /import/package/{id}/step/{step_id}/retry          Retry failed rows of a step.
+ *   POST   /import/package/{id}/step/{step_id}/accept         Accept a step completed with failed rows.
  *   POST   /import/package/{id}/step/{step_id}/report         Report an external step's outcome.
- *   POST   /import/package/{id}/advance                       Start the next runnable step.
+ *   POST   /import/package/{id}/advance                       Start (or resume) the next step.
  *
  * Import steps are staged sessions run by the importer's Action Scheduler
  * chunk engine; their status and counts are derived from the engine on every
@@ -75,6 +79,11 @@ final class PackageController
                 'permission_callback' => $permission,
             ],
             [
+                'methods'             => 'POST',
+                'callback'            => [$this, 'handleUpdate'],
+                'permission_callback' => $permission,
+            ],
+            [
                 'methods'             => 'DELETE',
                 'callback'            => [$this, 'handleDelete'],
                 'permission_callback' => $permission,
@@ -93,9 +102,27 @@ final class PackageController
             'permission_callback' => $permission,
         ]);
 
+        register_rest_route($namespace, $packageBase . '/step/' . self::STEP_ID_PATTERN . '/replace', [
+            'methods'             => 'POST',
+            'callback'            => [$this, 'handleReplaceStep'],
+            'permission_callback' => $permission,
+        ]);
+
         register_rest_route($namespace, $packageBase . '/step/' . self::STEP_ID_PATTERN . '/run', [
             'methods'             => 'POST',
             'callback'            => [$this, 'handleRunStep'],
+            'permission_callback' => $permission,
+        ]);
+
+        register_rest_route($namespace, $packageBase . '/step/' . self::STEP_ID_PATTERN . '/retry', [
+            'methods'             => 'POST',
+            'callback'            => [$this, 'handleRetryStep'],
+            'permission_callback' => $permission,
+        ]);
+
+        register_rest_route($namespace, $packageBase . '/step/' . self::STEP_ID_PATTERN . '/accept', [
+            'methods'             => 'POST',
+            'callback'            => [$this, 'handleAcceptStep'],
             'permission_callback' => $permission,
         ]);
 
@@ -170,11 +197,93 @@ final class PackageController
     public function handleDelete(WP_REST_Request $request)
     {
         $packageId = (string) $request['package_id'];
-        if (!$this->service->deletePackage($packageId)) {
+        $result = $this->service->deletePackage($packageId);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+        if (!$result) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
         }
 
         return new WP_REST_Response(['deleted' => true, 'package_id' => $packageId], 200);
+    }
+
+    /**
+     * POST /import/package/{id} — update name and/or metadata (wizard state).
+     *
+     * Body (JSON): {name?, metadata?}.
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    public function handleUpdate(WP_REST_Request $request)
+    {
+        $params = array_merge($this->jsonParams($request), $request->get_params());
+        $fields = [];
+        if (array_key_exists('name', $params)) {
+            $fields['name'] = $this->cleanText($params['name'], 255);
+        }
+        if (array_key_exists('metadata', $params)) {
+            $fields['metadata'] = $this->decodeArrayParam($params['metadata']);
+            if ($fields['metadata'] === null) {
+                return $this->error('package_metadata_invalid', __('metadata must be an object.', 'wicket-wp-importer'), 400);
+            }
+        }
+
+        $result = $this->service->updatePackage((string) $request['package_id'], $fields);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+
+        return new WP_REST_Response($result, 200);
+    }
+
+    /**
+     * POST /import/package/{id}/step/{step_id}/replace — replace an import
+     * step's CSV, keeping the step's ID, position and dependencies.
+     *
+     * Multipart: `file` (CSV).
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    public function handleReplaceStep(WP_REST_Request $request)
+    {
+        $result = $this->service->replaceStep((string) $request['package_id'], (int) $request['step_id'], $request);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+
+        return new WP_REST_Response($result, 200);
+    }
+
+    /**
+     * POST /import/package/{id}/step/{step_id}/retry — retry failed rows.
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    public function handleRetryStep(WP_REST_Request $request)
+    {
+        $result = $this->service->retryStep((string) $request['package_id'], (int) $request['step_id']);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+
+        return new WP_REST_Response($result, 200);
+    }
+
+    /**
+     * POST /import/package/{id}/step/{step_id}/accept — accept a step completed
+     * with failed rows so dependents can run.
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    public function handleAcceptStep(WP_REST_Request $request)
+    {
+        $result = $this->service->acceptStep((string) $request['package_id'], (int) $request['step_id']);
+        if (is_wp_error($result)) {
+            return $result;
+        }
+
+        return new WP_REST_Response($result, 200);
     }
 
     /**

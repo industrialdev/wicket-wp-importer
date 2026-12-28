@@ -1470,10 +1470,16 @@ class ImportAdminPage
     public static function statusLabel(array|string $batch): string
     {
         $status = is_string($batch) ? $batch : (string) ($batch['status'] ?? '');
+        // The export flows (individual / org / bundle) create memberships, not
+        // lockbox orders; keep the cheque wording for cheque and legacy rows.
+        $isExportFlow = !is_string($batch)
+            && in_array((string) ($batch['import_flow'] ?? ''), ['individual', 'org', 'bundle'], true);
 
         return match ($status) {
             'pending' => __('Queued', 'wicket-wp-importer'),
-            'running' => __('Creating orders (step 1)', 'wicket-wp-importer'),
+            'running' => $isExportFlow
+                ? __('Importing rows', 'wicket-wp-importer')
+                : __('Creating orders (step 1)', 'wicket-wp-importer'),
             'pending_review' => __('Ready for payment matching', 'wicket-wp-importer'),
             'phase2_running' => __('Matching payments (step 2)', 'wicket-wp-importer'),
             'processing_complete' => __('Completed, needs attention', 'wicket-wp-importer'),
@@ -1520,9 +1526,14 @@ class ImportAdminPage
                 // WWID-2772: a clean cheque drain lands here with zero matched
                 // payments (rows updated in place, nothing to reconcile), so
                 // flow decides the noun; only the member flow imports members.
-                return ($batch['import_flow'] ?? '') === 'cheque' || $hasPhase2
-                    ? __('Lockbox complete', 'wicket-wp-importer')
-                    : __('Members imported', 'wicket-wp-importer');
+                if (($batch['import_flow'] ?? '') === 'cheque' || $hasPhase2) {
+                    return __('Lockbox complete', 'wicket-wp-importer');
+                }
+                if (in_array((string) ($batch['import_flow'] ?? ''), ['individual', 'org', 'bundle'], true)) {
+                    return __('Import complete', 'wicket-wp-importer');
+                }
+
+                return __('Members imported', 'wicket-wp-importer');
             case 'failed':
                 return __('Import failed', 'wicket-wp-importer');
             case 'phase2_running':
@@ -1573,6 +1584,16 @@ class ImportAdminPage
         $batch = ($batchId !== '')
             ? $batchProcessor->getBatchBySession($batchProcessor->getSessionByBatch($batchId) ?? '')
             : null;
+
+        // A session owned by an open import package step is released through
+        // the package (delete/replace the step), never cleared here: clearing
+        // would leave the step pointing at a wiped session.
+        if ($batch !== null
+            && (new \WicketImporter\BulkImport\Package\PackageRepository())
+                ->hasOpenStepForSession((string) $batch['session_id'])) {
+            wp_safe_redirect(add_query_arg('wicket_import_notice', 'session_clear_failed', $historyUrl));
+            exit;
+        }
 
         // The engine owns the guard (pending/running/pending_review) and the
         // audit policy (pre-run deletes rows; pending_review keeps them). A

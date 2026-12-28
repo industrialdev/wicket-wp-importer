@@ -176,7 +176,9 @@ final class MembershipRowSupport
         array $person,
         array $row,
         int $stagingId,
-        ?Logger $logger = null
+        ?Logger $logger = null,
+        string $flow = 'member',
+        ?string $startDateOverride = null
     ): MembershipResult {
         $bundlePostId = self::findBundlePostId($bundleUuid);
         if ($bundlePostId === 0) {
@@ -208,17 +210,20 @@ final class MembershipRowSupport
             $productId = $variationId;
         }
 
-        // Historical bundles: add_member()'s start-date resolver refuses a
-        // bundle that has already ended (bundle_ended). Anchor the member to
-        // the bundle's own start date in that case; live/future bundles keep
-        // the normal dynamic resolution.
-        $startOverride = null;
-        $dates = $bundle->get_dates();
-        if (is_array($dates) && !empty($dates['starts_at']) && !empty($dates['ends_at'])) {
-            $now = new \DateTime('now', new \DateTimeZone('UTC'));
-            $bundleEnd = new \DateTime((string) $dates['ends_at'], new \DateTimeZone('UTC'));
-            if ($now > $bundleEnd) {
-                $startOverride = (string) $dates['starts_at'];
+        // Start date: an export row's explicit CSV starts_at wins (migration
+        // rows carry their own dates). Otherwise, historical bundles:
+        // add_member()'s start-date resolver refuses a bundle that has already
+        // ended (bundle_ended), so anchor the member to the bundle's own start;
+        // live/future bundles keep the normal dynamic resolution.
+        $startOverride = $startDateOverride;
+        if ($startOverride === null) {
+            $dates = $bundle->get_dates();
+            if (is_array($dates) && !empty($dates['starts_at']) && !empty($dates['ends_at'])) {
+                $now = new \DateTime('now', new \DateTimeZone('UTC'));
+                $bundleEnd = new \DateTime((string) $dates['ends_at'], new \DateTimeZone('UTC'));
+                if ($now > $bundleEnd) {
+                    $startOverride = (string) $dates['starts_at'];
+                }
             }
         }
 
@@ -239,10 +244,16 @@ final class MembershipRowSupport
         $wicketUuid = (string) get_post_meta($membershipId, 'membership_wicket_uuid', true);
 
         // The bundle owns the subscription; no standalone subscription action.
+        // The member flow keeps its established hook (client extensions hook
+        // it); the export flows fire their own flow-scoped hook so a member
+        // listener (e.g. a Bar ID minter) is never triggered for them.
+        $hook = $flow === 'member'
+            ? 'wicket_import_post_membership_create'
+            : sprintf('wicket_import_post_%s_membership_create', $flow);
         try {
-            do_action('wicket_import_post_membership_create', $membershipId, $person, $row, $stagingId);
+            do_action($hook, $membershipId, $person, $row, $stagingId);
         } catch (\Throwable $e) {
-            $logger?->warning('wicket_import_post_membership_create handler threw after bundle member creation; the row stays created.', [
+            $logger?->warning(sprintf('%s handler threw after bundle member creation; the row stays created.', $hook), [
                 'error' => $e->getMessage(),
             ]);
         }

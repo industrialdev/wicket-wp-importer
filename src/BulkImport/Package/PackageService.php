@@ -138,7 +138,7 @@ final class PackageService
             // what serializes execution, so the one-active-session upload gate
             // does not apply here.
             $staged = (new UploadStager(Plugin::get_instance()->Logger()))
-                ->stage($upload, $type, capAtInlineMax: false, bypassActiveSessionGate: true);
+                ->stage($upload, $type, capAtInlineMax: false, bypassActiveSessionGate: true, acceptBundleLink: true);
             if (is_wp_error($staged)) {
                 return $staged;
             }
@@ -173,7 +173,10 @@ final class PackageService
             'session_id' => $sessionId,
         ]);
 
-        return $this->getPackage($packageId) ?? $step;
+        $package = $this->getPackage($packageId) ?? $step;
+        $package['created_step_id'] = (int) $step['id'];
+
+        return $package;
     }
 
     /**
@@ -214,17 +217,118 @@ final class PackageService
     }
 
     /**
-     * Delete a package and its step rows. Staged sessions are left untouched
-     * (they are cleared through the session DELETE route if wanted).
+     * Update a package's name and/or metadata (wizard state).
+     *
+     * @param array<string,mixed> $fields name and/or metadata.
+     *
+     * @return array<string,mixed>|WP_Error
      */
-    public function deletePackage(string $packageId): bool
+    public function updatePackage(string $packageId, array $fields): array|WP_Error
+    {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $update = [];
+        if (array_key_exists('name', $fields)) {
+            $name = trim((string) $fields['name']);
+            if ($name === '') {
+                return $this->error('package_name_required', __('A package name is required.', 'wicket-wp-importer'), 400);
+            }
+            $update['name'] = $name;
+        }
+        if (array_key_exists('metadata', $fields)) {
+            if (!is_array($fields['metadata'])) {
+                return $this->error('package_metadata_invalid', __('metadata must be an object.', 'wicket-wp-importer'), 400);
+            }
+            $update['metadata'] = $fields['metadata'];
+        }
+
+        if ($update !== []) {
+            $this->repository->updatePackage($packageId, $update);
+        }
+
+        return $this->getPackage($packageId) ?? [];
+    }
+
+    /**
+     * Delete a package, its step rows, and release its staged sessions so they
+     * do not keep blocking manual uploads. Refuses while any import step has a
+     * run in flight.
+     *
+     * @return bool|WP_Error
+     */
+    public function deletePackage(string $packageId): bool|WP_Error
     {
         if ($this->repository->getPackage($packageId) === null) {
             return false;
         }
+
+        $steps = $this->syncSteps($packageId);
+        foreach ($steps as $step) {
+            if ($this->stepInFlight($step)) {
+                return $this->error(
+                    'package_step_running',
+                    __('An import step has a run in flight; wait for it to finish before deleting the package.', 'wicket-wp-importer'),
+                    409
+                );
+            }
+        }
+
+        foreach ($steps as $step) {
+            $this->releaseStepSession($step);
+        }
         $this->repository->deletePackage($packageId);
 
         return true;
+    }
+
+    /**
+     * True when an import step's chunk chain is queued or a worker holds rows.
+     *
+     * @param array<string,mixed> $step
+     */
+    private function stepInFlight(array $step): bool
+    {
+        if (!Flows::isPackageImportFlow($step['step_type'])) {
+            return false;
+        }
+        $sessionId = (string) ($step['session_id'] ?? '');
+        if ($sessionId === '') {
+            return false;
+        }
+        $plugin = Plugin::get_instance();
+
+        return $plugin->BatchProcessor()->hasPendingChunk($sessionId)
+            || $plugin->StagingTable()->isSessionRunning($sessionId);
+    }
+
+    /**
+     * Release a removed step's staged session: pending/processing rows expire
+     * and a still-running batch row is marked cleared, so the session stops
+     * blocking manual uploads and the TTL reaper.
+     *
+     * @param array<string,mixed> $step
+     */
+    private function releaseStepSession(array $step): void
+    {
+        if (!Flows::isPackageImportFlow($step['step_type'])) {
+            return;
+        }
+        $sessionId = (string) ($step['session_id'] ?? '');
+        if ($sessionId === '') {
+            return;
+        }
+
+        global $wpdb;
+        Plugin::get_instance()->StagingTable()->releaseSession($sessionId);
+        $wpdb->update(
+            $wpdb->prefix . 'wicket_import_batches',
+            ['status' => 'cleared', 'finished_at' => current_time('mysql', true)],
+            ['session_id' => $sessionId, 'status' => 'running'],
+            ['%s', '%s'],
+            ['%s', '%s']
+        );
     }
 
     /**
@@ -312,8 +416,20 @@ final class PackageService
                 continue;
             }
 
-            // The first unfinished step decides. If it is already running, or
-            // failed (waiting for the operator to remove it), nothing starts.
+            // A stalled running import step is resumed here (chain died after
+            // a wp-cron miss): the first unfinished step still decides.
+            if ($step['status'] === 'running'
+                && Flows::isPackageImportFlow($step['step_type'])
+                && $this->isImportStepResumable($step)) {
+                $result = $this->startImportStep($step);
+                if (is_wp_error($result)) {
+                    return $result;
+                }
+                break;
+            }
+
+            // Otherwise: running, failed or completed_with_failures (waiting for
+            // the operator to retry/accept/remove it) -> nothing starts.
             if ($step['status'] !== 'pending') {
                 break;
             }
@@ -357,21 +473,164 @@ final class PackageService
         // Never delete a step whose import chain is still in flight: its chunk
         // chain would keep running unsupervised and the next step could start
         // on top of it.
-        if (Flows::isPackageImportFlow($step['step_type'])) {
-            $sessionId = (string) ($step['session_id'] ?? '');
-            if ($sessionId !== '') {
-                $plugin = Plugin::get_instance();
-                if ($plugin->BatchProcessor()->hasPendingChunk($sessionId) || $plugin->StagingTable()->isSessionRunning($sessionId)) {
-                    return $this->error(
-                        'package_step_running',
-                        __('This step has an import run in flight; wait for it to finish before deleting the step.', 'wicket-wp-importer'),
-                        409
-                    );
-                }
-            }
+        if ($this->stepInFlight($step)) {
+            return $this->error(
+                'package_step_running',
+                __('This step has an import run in flight; wait for it to finish before deleting the step.', 'wicket-wp-importer'),
+                409
+            );
         }
 
         $this->repository->deleteStep($packageId, $stepId);
+        // Release the staged session so it does not keep blocking manual uploads.
+        $this->releaseStepSession($step);
+
+        return $this->getPackage($packageId) ?? [];
+    }
+
+    /**
+     * Retry a failed step.
+     *
+     * Import steps: reset the session's FAILED rows to pending (needs_review
+     * and email_conflict are human decisions and stay put), re-open the batch
+     * and re-arm the chunk chain. External steps: run the step again.
+     *
+     * @return array<string,mixed>|WP_Error The synced package.
+     */
+    public function retryStep(string $packageId, int $stepId): array|WP_Error
+    {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $steps = $this->syncSteps($packageId);
+        $step = $this->findStep($steps, $stepId);
+        if ($step === null) {
+            return $this->error('package_step_not_found', __('Import package step not found.', 'wicket-wp-importer'), 404);
+        }
+
+        if (!Flows::isPackageImportFlow($step['step_type'])) {
+            if ($step['status'] !== 'failed') {
+                return $this->error('package_step_not_retryable', __('Only a failed step can be retried.', 'wicket-wp-importer'), 409);
+            }
+
+            return $this->runStep($packageId, $stepId);
+        }
+
+        if (!in_array($step['status'], ['failed', 'completed_with_failures'], true)) {
+            return $this->error('package_step_not_retryable', __('Only a failed step, or one completed with failed rows, can be retried.', 'wicket-wp-importer'), 409);
+        }
+
+        $sessionId = (string) ($step['session_id'] ?? '');
+        if ($sessionId === '') {
+            return $this->error('package_step_no_session', __('This import step has no staged session.', 'wicket-wp-importer'), 409);
+        }
+
+        $plugin = Plugin::get_instance();
+        $batchProcessor = $plugin->BatchProcessor();
+        $staging = $plugin->StagingTable();
+
+        if ($batchProcessor->hasPendingChunk($sessionId) || $staging->isSessionRunning($sessionId)) {
+            return $this->error('package_step_running', __('This step is already queued or running.', 'wicket-wp-importer'), 409);
+        }
+
+        $reset = $staging->resetFailedForRetry($sessionId);
+        if ($reset === 0) {
+            return $this->error('package_step_nothing_to_retry', __('This step has no failed rows to retry.', 'wicket-wp-importer'), 409);
+        }
+
+        if ($batchProcessor->reopenForRetry($sessionId) === null) {
+            return $this->error('package_step_retry_unavailable', __('The batch for this step could not be re-opened for a retry.', 'wicket-wp-importer'), 409);
+        }
+
+        $batchId = $batchProcessor->startChainOnUploadBatch($sessionId);
+        if ($batchId === null) {
+            $batchProcessor->rollbackReopenedBatch($sessionId);
+
+            return $this->error('package_step_retry_unavailable', __('The retry could not be scheduled; try again.', 'wicket-wp-importer'), 409);
+        }
+
+        $this->repository->updateStep($stepId, [
+            'status'         => 'running',
+            'batch_id'       => $batchId,
+            'started_at'     => current_time('mysql', true),
+            'finished_at'    => null,
+            'result_summary' => null,
+        ]);
+
+        return $this->getPackage($packageId) ?? [];
+    }
+
+    /**
+     * Accept a step that completed with failed rows: marks it completed so
+     * dependent steps can run (the operator reviewed the failures).
+     *
+     * @return array<string,mixed>|WP_Error The synced package.
+     */
+    public function acceptStep(string $packageId, int $stepId): array|WP_Error
+    {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $steps = $this->syncSteps($packageId);
+        $step = $this->findStep($steps, $stepId);
+        if ($step === null) {
+            return $this->error('package_step_not_found', __('Import package step not found.', 'wicket-wp-importer'), 404);
+        }
+        if (!Flows::isPackageImportFlow($step['step_type']) || $step['status'] !== 'completed_with_failures') {
+            return $this->error('package_step_not_acceptable', __('Only an import step completed with failed rows can be accepted.', 'wicket-wp-importer'), 409);
+        }
+
+        $this->repository->updateStep($stepId, [
+            'status'      => 'completed',
+            'finished_at' => current_time('mysql', true),
+        ]);
+
+        return $this->getPackage($packageId) ?? [];
+    }
+
+    /**
+     * Replace an import step's CSV with a fresh upload, keeping the step's ID,
+     * position, label, config and dependencies so ordering is preserved.
+     * Refuses while the step has a run in flight.
+     *
+     * @return array<string,mixed>|WP_Error The synced package.
+     */
+    public function replaceStep(string $packageId, int $stepId, WP_REST_Request $upload): array|WP_Error
+    {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $steps = $this->syncSteps($packageId);
+        $step = $this->findStep($steps, $stepId);
+        if ($step === null) {
+            return $this->error('package_step_not_found', __('Import package step not found.', 'wicket-wp-importer'), 404);
+        }
+        if (!Flows::isPackageImportFlow($step['step_type'])) {
+            return $this->error('package_step_not_import', __('Only an import step takes a file.', 'wicket-wp-importer'), 409);
+        }
+        if ($this->stepInFlight($step)) {
+            return $this->error('package_step_running', __('This step has an import run in flight; wait for it to finish before replacing the file.', 'wicket-wp-importer'), 409);
+        }
+
+        $staged = (new UploadStager(Plugin::get_instance()->Logger()))
+            ->stage($upload, $step['step_type'], capAtInlineMax: false, bypassActiveSessionGate: true, acceptBundleLink: true);
+        if (is_wp_error($staged)) {
+            return $staged;
+        }
+
+        $this->releaseStepSession($step);
+
+        $this->repository->updateStep($stepId, [
+            'session_id'     => (string) $staged['session_id'],
+            'batch_id'       => (string) $staged['batch_id'],
+            'status'         => 'pending',
+            'started_at'     => null,
+            'finished_at'    => null,
+            'result_summary' => null,
+        ]);
 
         return $this->getPackage($packageId) ?? [];
     }
@@ -475,13 +734,14 @@ final class PackageService
         }
 
         // Terminal states are final: nothing to derive.
-        if (in_array($step['status'], ['completed', 'failed', 'skipped'], true)) {
+        if (in_array($step['status'], ['completed', 'failed', 'skipped', 'completed_with_failures'], true)) {
             return $step;
         }
 
         $plugin = Plugin::get_instance();
         $batch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
         $summary = $plugin->StagingTable()->getImportSummary($sessionId);
+        $invalid = (int) ($plugin->StagingTable()->getValidationSummary($sessionId)['invalid'] ?? 0);
 
         // Only valid/warning rows are claimable; invalid rows stay 'pending'
         // forever and must not hold the step in a running state.
@@ -498,14 +758,11 @@ final class PackageService
         } elseif (in_array($batchStatus, ['failed', 'abandoned', 'cleared'], true)) {
             // Engine abort / cleared session: the step failed even if rows are
             // still pending (a package retry can re-open the batch).
-            $summaryOut = $this->importResultSummary($summary);
+            $summaryOut = $this->importResultSummary($summary, $invalid);
             $newStatus = 'failed';
         } elseif (in_array($batchStatus, ['completed', 'pending_review'], true)) {
-            // The run finished. A run where nothing succeeded is a failed step:
-            // an all-invalid or all-failed file must not unblock dependents.
-            $summaryOut = $this->importResultSummary($summary);
-            $succeeded = $summaryOut['imported'] + $summaryOut['updated'] + $summaryOut['skipped'];
-            $newStatus = $succeeded === 0 ? 'failed' : 'completed';
+            $summaryOut = $this->importResultSummary($summary, $invalid);
+            $newStatus = $this->statusForFinishedRun($summaryOut);
         } elseif ($importablePending > 0) {
             // Importable rows still pending: uploaded but not started, or the
             // chain is between chunks. started_at (written when the step is
@@ -519,9 +776,8 @@ final class PackageService
             if (!$plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
                 $plugin->BatchProcessor()->finishRunBySession($sessionId, 'completed');
                 $summary = $plugin->StagingTable()->getImportSummary($sessionId);
-                $summaryOut = $this->importResultSummary($summary);
-                $succeeded = $summaryOut['imported'] + $summaryOut['updated'] + $summaryOut['skipped'];
-                $newStatus = $succeeded === 0 ? 'failed' : 'completed';
+                $summaryOut = $this->importResultSummary($summary, $invalid);
+                $newStatus = $this->statusForFinishedRun($summaryOut);
             } else {
                 $newStatus = 'running';
             }
@@ -537,7 +793,7 @@ final class PackageService
             if ($newStatus === 'running' && empty($step['started_at'])) {
                 $fields['started_at'] = current_time('mysql', true);
             }
-            if (in_array($newStatus, ['completed', 'failed'], true)) {
+            if (in_array($newStatus, ['completed', 'completed_with_failures', 'failed'], true)) {
                 $fields['finished_at'] = current_time('mysql', true);
             }
         }
@@ -728,9 +984,10 @@ final class PackageService
             $computed = 'pending';
         } elseif (in_array('running', $statuses, true)) {
             $computed = 'in_progress';
-        } elseif (in_array('failed', $statuses, true)) {
-            // A failed step halts advance(), so later pending steps cannot run:
-            // the package is failed until the operator retries or removes it.
+        } elseif (in_array('failed', $statuses, true) || in_array('completed_with_failures', $statuses, true)) {
+            // A failed (or failed-rows) step halts advance(), so later pending
+            // steps cannot run: the package is failed until the operator
+            // retries, accepts or removes the step.
             $computed = 'failed';
         } elseif (in_array('pending', $statuses, true)) {
             $computed = in_array('completed', $statuses, true) ? 'in_progress' : 'pending';
@@ -770,9 +1027,17 @@ final class PackageService
             $steps[$index]['blocked_by'] = $blockedBy;
             $steps[$index]['ready'] = $step['status'] === 'pending' && $blockedBy === [];
 
+            $isImport = Flows::isPackageImportFlow($step['step_type']);
+            $steps[$index]['resumable'] = $isImport
+                && $step['status'] === 'running'
+                && $this->isImportStepResumable($step);
+
             $sessionId = (string) ($step['session_id'] ?? '');
-            if (Flows::isPackageImportFlow($step['step_type']) && $sessionId !== '') {
-                $steps[$index]['progress'] = $plugin->StagingTable()->getImportSummary($sessionId);
+            if ($isImport && $sessionId !== '') {
+                $progress = $plugin->StagingTable()->getImportSummary($sessionId);
+                $progress['pending_importable'] = $plugin->StagingTable()->countImportableInSession($sessionId);
+                $progress['invalid'] = (int) ($plugin->StagingTable()->getValidationSummary($sessionId)['invalid'] ?? 0);
+                $steps[$index]['progress'] = $progress;
             } else {
                 $steps[$index]['progress'] = null;
             }
@@ -845,13 +1110,34 @@ final class PackageService
     }
 
     /**
+     * Step status for a finished run: nothing succeeded -> failed; something
+     * succeeded but rows failed/review-pending -> completed_with_failures (a
+     * separate state that still blocks dependents until retried or accepted);
+     * otherwise completed.
+     *
+     * @param array<string,int> $summary importResultSummary() shape.
+     */
+    private function statusForFinishedRun(array $summary): string
+    {
+        $succeeded = $summary['imported'] + $summary['updated'] + $summary['skipped'];
+        $unsuccessful = $summary['failed'] + $summary['needs_review'] + $summary['email_conflict'];
+
+        if ($succeeded === 0) {
+            return 'failed';
+        }
+
+        return $unsuccessful > 0 ? 'completed_with_failures' : 'completed';
+    }
+
+    /**
      * Compact per-row outcome counts for an import step's result summary.
      *
      * @param array<string,int> $summary getImportSummary() shape.
+     * @param int               $invalid Rows flagged invalid at validation (stay pending).
      *
      * @return array<string,int>
      */
-    private function importResultSummary(array $summary): array
+    private function importResultSummary(array $summary, int $invalid = 0): array
     {
         return [
             'total'                    => array_sum($summary),
@@ -862,6 +1148,8 @@ final class PackageService
             'failed'                   => (int) ($summary['failed'] ?? 0),
             'needs_review'             => (int) ($summary['needs_review'] ?? 0),
             'email_conflict'           => (int) ($summary['email_conflict'] ?? 0),
+            'pending'                  => (int) ($summary['pending'] ?? 0),
+            'invalid'                  => $invalid,
         ];
     }
 

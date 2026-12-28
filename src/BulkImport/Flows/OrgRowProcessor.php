@@ -224,8 +224,9 @@ final class OrgRowProcessor implements RowProcessor
             ]);
         }
 
-        // post-create lets client extensions stamp their metadata, mirroring the member flow.
-        $this->fireSafe('wicket_import_post_membership_create', [
+        // Flow-scoped post-create hook: the member hook is reserved for the
+        // member flow so member-only client listeners never run for org rows.
+        $this->fireSafe('wicket_import_post_org_membership_create', [
             $membershipId,
             ['id' => $ownerUuid, 'email' => $user->user_email],
             $data,

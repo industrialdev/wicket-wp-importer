@@ -531,6 +531,46 @@ final class BatchProcessor
     }
 
     /**
+     * Re-open a COMPLETED or FAILED batch so a package step can retry its
+     * failed rows (rate-limit casualties). The caller resets the failed rows to
+     * pending first; returns the batch_id when importable rows exist and the
+     * batch is in a retryable terminal state, null otherwise.
+     */
+    public function reopenForRetry(string $sessionId): ?string
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        if ($batch === null) {
+            return null;
+        }
+
+        $status = (string) ($batch['status'] ?? '');
+        if (!in_array($status, ['completed', 'failed'], true)) {
+            return null;
+        }
+
+        $batchId = (string) ($batch['batch_id'] ?? '');
+        if ($batchId === '') {
+            return null;
+        }
+
+        if ((new ImportStagingTable())->countImportableInSession($sessionId) === 0) {
+            return null;
+        }
+
+        $wpdb->update(
+            $wpdb->prefix . self::TABLE,
+            ['status' => 'running', 'finished_at' => null],
+            ['batch_id' => $batchId],
+            ['%s', '%s'],
+            ['%s']
+        );
+
+        return $batchId;
+    }
+
+    /**
      * Undo a reopenFailedBatch() when the chain could not be re-armed (another
      * caller raced us). Only touches a batch that is currently 'running' with
      * no queued chunk, so it can never clobber a live chain.
@@ -790,7 +830,7 @@ final class BatchProcessor
         // second concurrent chunk on the same rows.
         $statuses = [
             \ActionScheduler_Store::STATUS_PENDING,
-            \ActionScheduler_Store::STATUS_IN_PROGRESS,
+            \ActionScheduler_Store::STATUS_RUNNING,
         ];
 
         foreach ($statuses as $status) {
@@ -879,13 +919,15 @@ final class BatchProcessor
             $extra = ['phase1_completed_at' => \current_time('mysql', true)];
             $finalStatus = 'completed';
 
+            // WWID-2629: Phase 1 is the last automated moment a membership is
+            // touched, so surface posts left without an MDP external_id here —
+            // otherwise the collision/failed flags only show up in wc-logs when
+            // someone greps for them, and the MDP shows no "Managed Externally"
+            // link with no signal at all. Runs for every flow (the new export
+            // flows write memberships too).
+            $this->logExternalIdFlagSummary();
+
             if ($flow === Flows::CHEQUE) {
-                // WWID-2629: Phase 1 is the last automated moment a membership is
-                // touched, so surface posts left without an MDP external_id here —
-                // otherwise the collision/failed flags only show up in wc-logs when
-                // someone greps for them, and the MDP shows no "Managed Externally"
-                // link with no signal at all.
-                $this->logExternalIdFlagSummary();
                 $finalStatus = 'pending_review';
                 $extra['conflicting_roles'] = $this->conflictingRolesJson($sessionId, $staging);
             }

@@ -51,14 +51,17 @@ final class UploadStager
         WP_REST_Request $request,
         string $flow,
         bool $capAtInlineMax,
-        bool $bypassActiveSessionGate = false
+        bool $bypassActiveSessionGate = false,
+        bool $acceptBundleLink = false
     ): array|WP_Error {
         $plugin = Plugin::get_instance();
         $columns = ColumnOrder::flowColumns($flow);
-        if ($flow === Flows::MEMBER) {
-            // Optional bundle-link header: accepted at parse time without
-            // changing the member template/export column set. Skip when an
-            // extension already declared the column.
+        if ($acceptBundleLink && $flow === Flows::MEMBER) {
+            // Optional bundle-link header, accepted ONLY on the chunked
+            // flow upload and package steps (the legacy /import/upload keeps
+            // its original contract and ignores an unknown header). It is
+            // added at parse time without changing the member template/export
+            // column set. Skip when an extension already declared the column.
             $hasBundleColumn = false;
             foreach ($columns as $column) {
                 if ($column->key === 'membership_bundle_uuid') {
