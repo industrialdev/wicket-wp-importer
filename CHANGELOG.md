@@ -5,6 +5,12 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 
 <!-- new releases inserted below this line -->
 
+## [1.0.76] - 2026-12-28
+
+### Maintenance
+- remove WWID-2439 capture images
+
+
 ## [1.0.75] - 2026-12-28
 
 ### Fixed
