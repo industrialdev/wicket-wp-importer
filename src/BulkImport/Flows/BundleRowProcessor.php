@@ -125,7 +125,20 @@ final class BundleRowProcessor implements RowProcessor
             ));
         }
 
-        $this->resyncBundleSubscription($bundle, $startsIso, $endsIso, $expiresIso, $status);
+        // Best-effort: the bundle post is created and dated; a WCS resync throw
+        // must not fail the row before the MDP UUID is stamped (that would leave
+        // a post that a re-run duplicates). The row message carries a note so
+        // the operator sees the subscription dates may need a manual fix.
+        $resyncNote = '';
+        try {
+            $this->resyncBundleSubscription($bundle, $startsIso, $endsIso, $expiresIso, $status);
+        } catch (\Throwable $e) {
+            $resyncNote = ' (subscription resync threw; check its dates)';
+            $this->logger?->warning('Bundle subscription resync threw; bundle created, subscription dates may need a manual fix.', [
+                'bundle_post_id' => $bundle->post_id,
+                'error' => $e->getMessage(),
+            ]);
+        }
 
         // Match the member flow: fall back to the WP post ID when the CSV does
         // not supply an External_ID, so the MDP always gets a value.
@@ -167,10 +180,11 @@ final class BundleRowProcessor implements RowProcessor
         ]);
 
         return RowResult::imported(null, sprintf(
-            'Membership Bundle created: post#%d, Membership Bundle UUID#%s%s',
+            'Membership Bundle created: post#%d, Membership Bundle UUID#%s%s%s',
             $bundle->post_id,
             $mdpUuid,
-            $externalIdNote
+            $externalIdNote,
+            $resyncNote
         ));
     }
 

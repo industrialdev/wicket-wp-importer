@@ -244,6 +244,36 @@ final class PackageRepository
     }
 
     /**
+     * Remove one step from a package.
+     */
+    public function deleteStep(string $packageId, int $stepId): void
+    {
+        global $wpdb;
+
+        $wpdb->delete($this->stepsTable, ['package_id' => $packageId, 'id' => $stepId], ['%s', '%d']);
+    }
+
+    /**
+     * True when this session belongs to a package step that has not finished
+     * (pending or running). Used by the kick route so a package-driven session
+     * is resumed by the package runner, never by a manual kick that would
+     * bypass the step's dependencies.
+     */
+    public function hasOpenStepForSession(string $sessionId): bool
+    {
+        global $wpdb;
+
+        $count = (int) $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT COUNT(*) FROM {$this->stepsTable} WHERE session_id = %s AND status IN ('pending','running')",
+                $sessionId
+            )
+        );
+
+        return $count > 0;
+    }
+
+    /**
      * Next position value (max + 1) for a package's steps.
      */
     private function nextPosition(string $packageId): int

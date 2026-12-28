@@ -167,7 +167,7 @@ final class OrgRowProcessor implements RowProcessor
             $membershipId = $controller->create_local_membership_record(
                 $mapping,
                 $wicketUuid,
-                !empty($data['skip_approval'])
+                $this->toBool($data['skip_approval'] ?? false)
             );
         } catch (\Throwable $e) {
             return RowResult::failed(sprintf('Organization membership creation threw: %s', $e->getMessage()));
@@ -212,10 +212,16 @@ final class OrgRowProcessor implements RowProcessor
             }
         }
 
-        // AD10: fire, don't call WCS. InlineSubscriptionCreator creates the
-        // no-order subscription for a renewal tier; post-create lets client
-        // extensions stamp their metadata, mirroring the member flow.
-        $this->fireSafe('wicket_import_create_subscription', [$membershipId, (int) $user->ID, $data, $stagingId]);
+        // AD10: fire, don't call WCS. Mirror the canonical org import's rule
+        // for when a renewal subscription is created: only an ACTIVE membership
+        // gets one, and only when the plugin option says "every membership" or
+        // (default) the tier renews via subscription. A historical import must
+        // not mint pending subscriptions for expired/form-flow memberships.
+        if ($this->shouldCreateRenewalSubscription($status, (bool) $tierShape['next_tier_subscription_renewal'])) {
+            $this->fireSafe('wicket_import_create_subscription', [$membershipId, (int) $user->ID, $data, $stagingId]);
+        }
+
+        // post-create lets client extensions stamp their metadata, mirroring the member flow.
         $this->fireSafe('wicket_import_post_membership_create', [
             $membershipId,
             ['id' => $ownerUuid, 'email' => $user->user_email],
@@ -228,6 +234,27 @@ final class OrgRowProcessor implements RowProcessor
             $membershipId,
             $wicketUuid
         ));
+    }
+
+    /**
+     * The canonical org import's subscription condition: active membership AND
+     * (plugin option "create subscriptions for every membership" OR the default
+     * "tier subscription only" with a subscription-renewal tier).
+     */
+    private function shouldCreateRenewalSubscription(string $status, bool $tierRenewsBySubscription): bool
+    {
+        if ($status !== Wicket_Memberships::STATUS_ACTIVE) {
+            return false;
+        }
+
+        $options = get_option('wicket_membership_plugin_options');
+        $options = is_array($options) ? $options : [];
+        $createAll = !empty($options['wicket_mship_import_create_subscriptions']);
+        $createTierOnly = isset($options['wicket_mship_import_create_subscriptions_tier_only'])
+            ? !empty($options['wicket_mship_import_create_subscriptions_tier_only'])
+            : true;
+
+        return $createAll || ($createTierOnly && $tierRenewsBySubscription);
     }
 
     /**
@@ -324,6 +351,19 @@ final class OrgRowProcessor implements RowProcessor
         ]);
 
         return $query->have_posts();
+    }
+
+    /**
+     * Parse a CSV cell as a boolean the way a human writes it ("false"/"no" are
+     * false, unlike PHP's !empty() which treats every non-empty string as true).
+     */
+    private function toBool(mixed $value): bool
+    {
+        if (is_bool($value)) {
+            return $value;
+        }
+
+        return filter_var($value, FILTER_VALIDATE_BOOLEAN);
     }
 
     /**

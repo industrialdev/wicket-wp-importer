@@ -145,6 +145,10 @@ final class DefaultColumns
                 key: 'previous_external_id',
                 label: __('Previous External ID', 'wicket-wp-importer'),
             ),
+            new ColumnDefinition(
+                key: 'skip_approval',
+                label: __('Skip Approval', 'wicket-wp-importer'),
+            ),
         ];
     }
 
@@ -247,6 +251,14 @@ final class DefaultColumns
                 validators: [['type' => 'required'], ['type' => 'email']],
                 dedup: true,
                 aliases: ['email address', 'email_address', 'e-mail', 'e mail', 'mail'],
+            ),
+            // Optional bundle link for a member row: when present, ImportAdapter
+            // creates the membership THROUGH that bundle (bundle dates/status,
+            // bundle subscription line item) instead of standalone. Mirrors the
+            // memberships Import_Controller's Membership_Bundle_UUID column.
+            new ColumnDefinition(
+                key: 'membership_bundle_uuid',
+                label: __('Membership Bundle UUID', 'wicket-wp-importer'),
             ),
         ];
     }

@@ -25,6 +25,7 @@ use WP_REST_Response;
  *   GET    /import/package/{id}                               Package with steps + progress.
  *   DELETE /import/package/{id}                               Delete package + step rows.
  *   POST   /import/package/{id}/step                          Add a step (multipart CSV for import flows).
+ *   DELETE /import/package/{id}/step/{step_id}                Remove a step.
  *   POST   /import/package/{id}/step/{step_id}/run            Run one step (dependency-checked).
  *   POST   /import/package/{id}/step/{step_id}/report         Report an external step's outcome.
  *   POST   /import/package/{id}/advance                       Start the next runnable step.
@@ -83,6 +84,12 @@ final class PackageController
         register_rest_route($namespace, $packageBase . '/step', [
             'methods'             => 'POST',
             'callback'            => [$this, 'handleAddStep'],
+            'permission_callback' => $permission,
+        ]);
+
+        register_rest_route($namespace, $packageBase . '/step/' . self::STEP_ID_PATTERN, [
+            'methods'             => 'DELETE',
+            'callback'            => [$this, 'handleDeleteStep'],
             'permission_callback' => $permission,
         ]);
 
@@ -203,6 +210,21 @@ final class PackageController
             $request
         );
 
+        if (is_wp_error($result)) {
+            return $result;
+        }
+
+        return new WP_REST_Response($result, 200);
+    }
+
+    /**
+     * DELETE /import/package/{id}/step/{step_id} — remove a step.
+     *
+     * @return WP_REST_Response|WP_Error
+     */
+    public function handleDeleteStep(WP_REST_Request $request)
+    {
+        $result = $this->service->deleteStep((string) $request['package_id'], (int) $request['step_id']);
         if (is_wp_error($result)) {
             return $result;
         }

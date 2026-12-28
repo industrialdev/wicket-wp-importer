@@ -481,9 +481,78 @@ final class BatchProcessor
             return null;
         }
 
+        // Single-chain guard: never schedule a second chain for a session that
+        // already has a chunk queued or a worker holding claimed rows. Every
+        // caller (cheque run, run-batch, package step) goes through here, so
+        // the guard lives once.
+        if ($this->hasPendingChunk($sessionId) || (new ImportStagingTable())->isSessionRunning($sessionId)) {
+            return null;
+        }
+
         $this->scheduleNextChunk($batchId, $sessionId, 1);
 
         return $batchId;
+    }
+
+    /**
+     * Re-open a FAILED batch whose rows are still pending so the chunk chain
+     * can be re-armed (package step retry). Only a failed batch with importable
+     * rows left is re-openable; a batch that already completed, or one whose
+     * rows are all terminal, is not. Returns the batch_id, or null.
+     */
+    public function reopenFailedBatch(string $sessionId): ?string
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        if ($batch === null || (string) ($batch['status'] ?? '') !== 'failed') {
+            return null;
+        }
+
+        $batchId = (string) ($batch['batch_id'] ?? '');
+        if ($batchId === '') {
+            return null;
+        }
+
+        if ((new ImportStagingTable())->countImportableInSession($sessionId) === 0) {
+            return null;
+        }
+
+        $wpdb->update(
+            $wpdb->prefix . self::TABLE,
+            ['status' => 'running', 'finished_at' => null],
+            ['batch_id' => $batchId],
+            ['%s', '%s'],
+            ['%s']
+        );
+
+        return $batchId;
+    }
+
+    /**
+     * Undo a reopenFailedBatch() when the chain could not be re-armed (another
+     * caller raced us). Only touches a batch that is currently 'running' with
+     * no queued chunk, so it can never clobber a live chain.
+     */
+    public function rollbackReopenedBatch(string $sessionId): void
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        if ($batch === null || (string) ($batch['status'] ?? '') !== 'running') {
+            return;
+        }
+        if ($this->hasPendingChunk($sessionId)) {
+            return;
+        }
+
+        $wpdb->update(
+            $wpdb->prefix . self::TABLE,
+            ['status' => 'failed', 'finished_at' => \current_time('mysql', true)],
+            ['batch_id' => (string) $batch['batch_id']],
+            ['%s', '%s'],
+            ['%s']
+        );
     }
 
     /**

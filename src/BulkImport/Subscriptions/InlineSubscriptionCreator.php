@@ -61,7 +61,7 @@ final class InlineSubscriptionCreator
      */
     public function create(int $membershipPostId, int $userId, array $row = [], int $stagingId = 0): void
     {
-        if (! function_exists('wcs_create_subscription') || ! class_exists('WC_Subscriptions_Product')) {
+        if (!function_exists('wcs_create_subscription') || !class_exists('WC_Subscriptions_Product')) {
             $this->logger?->warning('Inline subscription creator skipped: WCS not available.', [
                 'membership_post_id' => $membershipPostId,
             ]);
@@ -100,7 +100,7 @@ final class InlineSubscriptionCreator
         }
 
         $product = function_exists('wc_get_product') ? wc_get_product($productId) : false;
-        if (! $product instanceof \WC_Product) {
+        if (!$product instanceof \WC_Product) {
             $this->logger?->warning('Inline subscription creator skipped: tier product could not be loaded.', [
                 'membership_post_id' => $membershipPostId,
                 'product_id'         => $productId,
@@ -112,7 +112,7 @@ final class InlineSubscriptionCreator
         [$period, $interval] = $this->billingForProduct($productId);
 
         $start = $this->date((string) get_post_meta($membershipPostId, 'membership_starts_at', true));
-        $end   = $this->date(
+        $end = $this->date(
             (string) (get_post_meta($membershipPostId, 'membership_expires_at', true)
                 ?: get_post_meta($membershipPostId, 'membership_ends_at', true))
         );
@@ -148,6 +148,7 @@ final class InlineSubscriptionCreator
 
         $sub->add_product($product, 1);
         $this->stampMembershipMeta($sub, $membershipPostId);
+        $this->stampOrgUuid($sub, $membershipPostId);
 
         // Manual renewal with a filterable placeholder method; imported members
         // carry no payment token. 'cheque' matches the cheque-flow default.
@@ -230,7 +231,7 @@ final class InlineSubscriptionCreator
     private function resolveProductId(int $membershipPostId): int
     {
         $tierPostId = (int) get_post_meta($membershipPostId, 'membership_tier_post_id', true);
-        if ($tierPostId <= 0 || ! class_exists(\Wicket_Memberships\Membership_Tier::class)) {
+        if ($tierPostId <= 0 || !class_exists(\Wicket_Memberships\Membership_Tier::class)) {
             $this->logger?->warning('Inline subscription creator skipped: no tier on membership / Membership_Tier missing.', [
                 'membership_post_id' => $membershipPostId,
                 'tier_post_id'       => $tierPostId,
@@ -324,12 +325,32 @@ final class InlineSubscriptionCreator
     }
 
     /**
+     * Stamp `_org_uuid` on the subscription's line items for an organization
+     * membership, matching what the canonical org import's renewal subscription
+     * carries (org subscription renewal reads it). No-op for person memberships.
+     */
+    private function stampOrgUuid(object $subscription, int $membershipPostId): void
+    {
+        $orgUuid = (string) get_post_meta($membershipPostId, 'org_uuid', true);
+        if ($orgUuid === '' || !method_exists($subscription, 'get_items')) {
+            return;
+        }
+
+        foreach ($subscription->get_items() as $item) {
+            if ($item !== null && method_exists($item, 'update_meta_data')) {
+                $item->update_meta_data('_org_uuid', $orgUuid);
+                $item->save();
+            }
+        }
+    }
+
+    /**
      * Stamp `_membership_post_id_renew` on the subscription's first line item so
      * the memberships renewal pointer is preserved across cycles.
      */
     private function stampMembershipMeta(object $subscription, int $membershipPostId): void
     {
-        if (! method_exists($subscription, 'get_items')) {
+        if (!method_exists($subscription, 'get_items')) {
             return;
         }
         $items = $subscription->get_items();

@@ -282,6 +282,16 @@ final class UploadController
             );
         }
 
+        // A session owned by an import package step is run through the package
+        // (run step / advance) so its dependencies and ordering are enforced.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'package_managed_session',
+                __('This session belongs to an import package step. Run it from the package (run step or advance).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
         if ($staging->isSessionRunning($sessionId) || $plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
             return $this->error(
                 'import_session_active',
@@ -415,6 +425,33 @@ final class UploadController
             );
         }
 
+        // A package-owned session is run through the package (run step / advance)
+        // so its dependencies and ordering are enforced.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'package_managed_session',
+                __('This session belongs to an import package step. Run it from the package (run step or advance).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        // Inline cap pre-check BEFORE the conflict pre-pass: a session uploaded
+        // through the chunked path can be larger than the inline cap, and the
+        // cap error must not fail the batch (that would also block /run-batch).
+        // Point the caller at the chunked runner instead.
+        $importableCount = $staging->countImportableInSession($sessionId);
+        if ($importableCount > WICKET_IMPORT_INLINE_MAX_ROWS) {
+            return $this->error(
+                'import_too_many_rows',
+                sprintf(
+                    __('This session has %1$d importable rows; the inline run is capped at %2$d. Use the chunked batch runner (/run-batch) for this session.', 'wicket-wp-importer'),
+                    $importableCount,
+                    WICKET_IMPORT_INLINE_MAX_ROWS
+                ),
+                413
+            );
+        }
+
         $pipeline = $plugin->Pipeline();
 
         // Concurrency guard (Task 12.9): reject re-entry while a previous /run
@@ -423,8 +460,10 @@ final class UploadController
         // the fast-fail layer that returns 409 before the request thread
         // spends time on runConflictCheck + a 0-row claim. Defends against
         // client double-click, JS fetch retry on slow response, and any
-        // session that crashed mid-run and left rows in 'processing'.
-        if ($staging->isSessionRunning($sessionId)) {
+        // session that crashed mid-run and left rows in 'processing'. A queued
+        // chunk chain (chunked run between chunks) also counts as in-flight:
+        // the inline loop would otherwise claim the same pending rows.
+        if ($staging->isSessionRunning($sessionId) || $plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
             return $this->error(
                 'import_session_active',
                 __('A previous run for this session is still in progress. Wait for it to finish or check the results screen before retrying.', 'wicket-wp-importer'),
@@ -841,7 +880,7 @@ final class UploadController
         // used to start a SECOND batch row for the same session, which made
         // the Clear/Abandon buttons act on ambiguous rows. Same guard as the
         // member /run endpoint above.
-        if ($staging->isSessionRunning($sessionId)) {
+        if ($staging->isSessionRunning($sessionId) || $plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
             return $this->error(
                 'import_session_active',
                 __('A previous run for this session is still in progress. Wait for it to finish or check the results screen before retrying.', 'wicket-wp-importer'),
@@ -964,6 +1003,17 @@ final class UploadController
             );
         }
 
+        // A session owned by an open package step is resumed by the package
+        // runner (advance/run), never by a manual kick: kicking an uploaded
+        // but not-started package session would bypass its step dependencies.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'kick_package_managed',
+                __('This session belongs to an import package step. Resume it from the package (advance or run step).', 'wicket-wp-importer'),
+                409
+            );
+        }
+
         // Refuse when a chunk action is already queued: a second kick (two
         // tabs, a retried fetch) would schedule a second concurrent chain and
         // break claimChunk's single-runner assumption. The stall signal is
@@ -979,11 +1029,14 @@ final class UploadController
 
         $batchId = Plugin::get_instance()->BatchProcessor()->startChainOnUploadBatch($sessionId);
         if ($batchId === null) {
-            return $this->error(
-                'kick_failed',
-                __('The batch could not be resumed. Clear it from Import History and re-upload the CSV.', 'wicket-wp-importer'),
-                409
-            );
+            // A stalled batch whose rows are still claimed ('processing') cannot
+            // be re-armed: a chunk worker may own them, or the stale-claim
+            // reaper will settle them to needs_review on its next pass.
+            $message = Plugin::get_instance()->StagingTable()->isSessionRunning($sessionId)
+                ? __('The batch has rows still marked processing from an interrupted chunk. Wait for the stale-claim reaper or clear the batch from Import History.', 'wicket-wp-importer')
+                : __('The batch could not be resumed. Clear it from Import History and re-upload the CSV.', 'wicket-wp-importer');
+
+            return $this->error('kick_failed', $message, 409);
         }
 
         return new WP_REST_Response(['session_id' => $sessionId, 'batch_id' => $batchId, 'kicked' => true], 200);

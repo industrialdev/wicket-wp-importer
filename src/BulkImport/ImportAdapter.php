@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace WicketImporter\BulkImport;
 
+use Wicket_Memberships\Membership_Bundle;
+use Wicket_Memberships\Membership_Bundle_Config;
 use Wicket_Memberships\Membership_Controller;
 use Wicket_Memberships\Membership_Tier;
 use Wicket_Memberships\Utilities;
@@ -72,6 +74,15 @@ final class ImportAdapter
         $user_id = $this->resolveUserId($data);
         if (!$user_id) {
             return MembershipResult::failed(sprintf('Could not resolve WP user for person %s.', $data->personUuid));
+        }
+
+        // Bundle-member path: a row carrying a Membership_Bundle_UUID creates
+        // the membership THROUGH its bundle (bundle dates/status, bundle
+        // subscription line item), never as a standalone record. Mirrors
+        // Import_Controller::create_bundle_member(). Requires the bundle flow
+        // to have run first (the bundle post must exist).
+        if (trim((string) ($data->row['membership_bundle_uuid'] ?? '')) !== '') {
+            return $this->createBundleMember($data, $tier, (int) $user_id);
         }
 
         // Resolve the start ONCE and feed the same value to both the MDP assign
@@ -154,6 +165,111 @@ final class ImportAdapter
         $this->fireSafe('wicket_import_post_membership_create', [(int) $membership_id, $data->person, $data->row, $data->stagingId]);
 
         return MembershipResult::created((int) $membership_id, $wicket_uuid);
+    }
+
+    /**
+     * Create a member membership THROUGH its bundle (row carries
+     * membership_bundle_uuid). Mirrors Import_Controller::create_bundle_member:
+     * bundle lookup by MDP UUID, tier-eligibility gate, first-product pick
+     * (variation preferred), then Membership_Bundle::add_member with the
+     * import-only status-guard bypass (historical bundles import as expired).
+     */
+    private function createBundleMember(MemberData $data, Membership_Tier $tier, int $userId): MembershipResult
+    {
+        $bundleUuid = trim((string) ($data->row['membership_bundle_uuid'] ?? ''));
+        $bundlePostId = $this->findBundlePostId($bundleUuid);
+        if ($bundlePostId === 0) {
+            return MembershipResult::failed(sprintf(
+                'Membership Bundle not found for Membership_Bundle_UUID#%s. Import bundles before members.',
+                $bundleUuid
+            ));
+        }
+
+        $bundle = new Membership_Bundle($bundlePostId);
+
+        if (!Membership_Bundle_Config::is_tier_eligible_for_bundle($bundle, $data->tierPostId)) {
+            return MembershipResult::skipped(sprintf(
+                'Skipped: membership tier is not eligible for this bundle configuration. Membership_Bundle_UUID#%s',
+                $bundleUuid
+            ));
+        }
+
+        $products = $tier->get_products_data();
+        if (empty($products)) {
+            return MembershipResult::failed('Membership tier has no products configured.');
+        }
+        // Pass parent product_id and variation_id separately: Membership_Bundle's
+        // provisioner validates product_id against the tier's PARENT ids and
+        // stores variation_id ?? product_id as membership_product_id. Passing a
+        // variation id as product_id (what the old org/individual CSV import
+        // did) fails with product_tier_mismatch for every variable-product tier.
+        $entry = $products[0];
+        $productId = (int) ($entry['product_id'] ?? 0);
+        $variationId = !empty($entry['variation_id']) ? (int) $entry['variation_id'] : null;
+        if ($productId <= 0 && $variationId !== null) {
+            $productId = $variationId;
+        }
+
+        // Historical bundles: add_member()'s start-date resolver refuses a bundle
+        // that has already ended (bundle_ended). Anchor the member to the bundle's
+        // own start date in that case so a migrated historical bundle accepts its
+        // members; live/future bundles keep the normal dynamic resolution.
+        $startOverride = null;
+        $dates = $bundle->get_dates();
+        if (is_array($dates) && !empty($dates['starts_at']) && !empty($dates['ends_at'])) {
+            $now = new \DateTime('now', new \DateTimeZone('UTC'));
+            $bundleEnd = new \DateTime((string) $dates['ends_at'], new \DateTimeZone('UTC'));
+            if ($now > $bundleEnd) {
+                $startOverride = (string) $dates['starts_at'];
+            }
+        }
+
+        $result = $bundle->add_member(
+            user_id: $userId,
+            tier_post_id: $data->tierPostId,
+            product_id: $productId,
+            variation_id: $variationId,
+            start_date_override: $startOverride,
+            skip_status_guard: true
+        );
+
+        if (is_wp_error($result)) {
+            return MembershipResult::failed('Bundle member creation failed: ' . $result->get_error_message());
+        }
+
+        $membershipId = (int) $result;
+        $wicketUuid = (string) get_post_meta($membershipId, 'membership_wicket_uuid', true);
+
+        // The bundle owns the subscription; no standalone subscription action.
+        $this->fireSafe('wicket_import_post_membership_create', [$membershipId, $data->person, $data->row, $data->stagingId]);
+
+        return MembershipResult::created($membershipId, $wicketUuid);
+    }
+
+    /**
+     * Resolve a bundle post ID by its MDP UUID meta (0 when not imported yet).
+     */
+    private function findBundlePostId(string $mdpUuid): int
+    {
+        if ($mdpUuid === '') {
+            return 0;
+        }
+
+        $query = new \WP_Query([
+            'post_type'      => \Wicket_Memberships\Helper::get_membership_bundle_cpt_slug(),
+            'post_status'    => 'any',
+            'meta_query'     => [
+                [
+                    'key'     => 'membership_bundle_mdp_uuid',
+                    'value'   => $mdpUuid,
+                    'compare' => '=',
+                ],
+            ],
+            'posts_per_page' => 1,
+            'fields'         => 'ids',
+        ]);
+
+        return $query->have_posts() ? (int) $query->posts[0] : 0;
     }
 
     /**

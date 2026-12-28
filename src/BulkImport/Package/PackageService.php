@@ -85,6 +85,17 @@ final class PackageService
             return $this->error('package_step_invalid_type', __('A step type is required.', 'wicket-wp-importer'), 400);
         }
 
+        if (!Flows::isPackageImportFlow($type) && !in_array($type, $this->externalTypes(), true)) {
+            return $this->error(
+                'package_step_invalid_type',
+                sprintf(
+                    'Unknown step type "%s". Use an import flow (member, org, bundle), an external type (subscription, link) or register a handler via wicket_import_package_step_handlers.',
+                    $type
+                ),
+                400
+            );
+        }
+
         $label = trim((string) ($params['label'] ?? ''));
         if ($label === '') {
             $label = $type;
@@ -224,7 +235,13 @@ final class PackageService
         }
 
         if ($step['status'] === 'running') {
-            return $this->error('package_step_running', __('This step is already running.', 'wicket-wp-importer'), 409);
+            // An import step whose chunk chain died (wp-cron miss) can be
+            // resumed here: running + batch running + no queued chunk + no
+            // claimed rows means nothing is in flight, so re-arm the chain.
+            $resumable = Flows::isPackageImportFlow($step['step_type']) && $this->isImportStepResumable($step);
+            if (!$resumable) {
+                return $this->error('package_step_running', __('This step is already running.', 'wicket-wp-importer'), 409);
+            }
         }
         if (in_array($step['status'], ['completed', 'skipped'], true)) {
             return $this->error('package_step_completed', __('This step has already completed.', 'wicket-wp-importer'), 409);
@@ -255,10 +272,12 @@ final class PackageService
     }
 
     /**
-     * Advance a package: run the first runnable pending step (in position
-     * order) and return the synced package. One step per call — the wizard
-     * polls and calls advance again as each step completes, which keeps the
-     * package strictly sequential and makes a reload mid-run harmless.
+     * Advance a package: start the next step in position order and return the
+     * synced package. Strictly sequential — the first step that is not yet
+     * completed/skipped decides: if it is running or blocked, nothing starts
+     * (a later step with no explicit depends_on never overtakes it). One step
+     * per call; the wizard polls and calls advance again as each completes,
+     * which keeps the package ordered and makes a reload mid-run harmless.
      *
      * @return array<string,mixed>|WP_Error
      */
@@ -272,11 +291,17 @@ final class PackageService
         $steps = $this->syncSteps($packageId);
 
         foreach ($steps as $step) {
-            if ($step['status'] !== 'pending') {
+            if (in_array($step['status'], ['completed', 'skipped'], true)) {
                 continue;
             }
+
+            // The first unfinished step decides. If it is already running, or
+            // failed (waiting for the operator to remove it), nothing starts.
+            if ($step['status'] !== 'pending') {
+                break;
+            }
             if ($this->blockingDependencies($steps, $step) !== []) {
-                continue;
+                break;
             }
 
             $result = Flows::isPackageImportFlow($step['step_type'])
@@ -287,10 +312,47 @@ final class PackageService
                 return $result;
             }
 
-            return $this->getPackage($packageId) ?? $package;
+            break;
         }
 
         return $this->getPackage($packageId) ?? $package;
+    }
+
+    /**
+     * Remove a step from a package. Its staged session is left untouched (clear
+     * it through DELETE /import/session/{id} if wanted) so the step can be
+     * replaced with a fresh upload after a failure.
+     *
+     * @return array<string,mixed>|WP_Error The synced package.
+     */
+    public function deleteStep(string $packageId, int $stepId): array|WP_Error
+    {
+        $steps = $this->syncSteps($packageId);
+        $step = $this->findStep($steps, $stepId);
+        if ($step === null) {
+            return $this->error('package_step_not_found', __('Import package step not found.', 'wicket-wp-importer'), 404);
+        }
+
+        // Never delete a step whose import chain is still in flight: its chunk
+        // chain would keep running unsupervised and the next step could start
+        // on top of it.
+        if (Flows::isPackageImportFlow($step['step_type'])) {
+            $sessionId = (string) ($step['session_id'] ?? '');
+            if ($sessionId !== '') {
+                $plugin = Plugin::get_instance();
+                if ($plugin->BatchProcessor()->hasPendingChunk($sessionId) || $plugin->StagingTable()->isSessionRunning($sessionId)) {
+                    return $this->error(
+                        'package_step_running',
+                        __('This step has an import run in flight; wait for it to finish before deleting the step.', 'wicket-wp-importer'),
+                        409
+                    );
+                }
+            }
+        }
+
+        $this->repository->deleteStep($packageId, $stepId);
+
+        return $this->getPackage($packageId) ?? [];
     }
 
     /**
@@ -322,6 +384,24 @@ final class PackageService
             return $this->error(
                 'package_step_import_managed',
                 __('Import steps report their own status from the import engine.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        if (!in_array($step['status'], ['running', 'failed', 'pending'], true)) {
+            return $this->error(
+                'package_step_completed',
+                __('This step has already finished; its outcome cannot be reported again.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
+        // A pending external step may only be SKIPPED (skip a tool step without
+        // running it); completed/failed require the step to have been started.
+        if ($step['status'] === 'pending' && $status !== 'skipped') {
+            return $this->error(
+                'package_step_not_running',
+                __('Start the step first (run or advance), then report its outcome, or report it as skipped.', 'wicket-wp-importer'),
                 409
             );
         }
@@ -378,39 +458,42 @@ final class PackageService
         $batch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
         $summary = $plugin->StagingTable()->getImportSummary($sessionId);
 
-        $pending = (int) ($summary['pending'] ?? 0);
+        // Only valid/warning rows are claimable; invalid rows stay 'pending'
+        // forever and must not hold the step in a running state.
+        $importablePending = $plugin->StagingTable()->countImportableInSession($sessionId);
         $processing = (int) ($summary['processing'] ?? 0);
         $batchStatus = (string) ($batch['status'] ?? '');
+        $started = !empty($step['started_at']);
 
         $newStatus = $step['status'];
         $summaryOut = null;
 
         if ($processing > 0) {
             $newStatus = 'running';
-        } elseif ($pending > 0) {
-            // Rows still pending: either uploaded but not started yet, or the
+        } elseif (in_array($batchStatus, ['failed', 'abandoned', 'cleared'], true)) {
+            // Engine abort / cleared session: the step failed even if rows are
+            // still pending (a package retry can re-open the batch).
+            $summaryOut = $this->importResultSummary($summary);
+            $newStatus = 'failed';
+        } elseif (in_array($batchStatus, ['completed', 'pending_review'], true)) {
+            // The run finished. A run where nothing succeeded and something
+            // failed is a failed step (it must not unblock dependent steps).
+            $summaryOut = $this->importResultSummary($summary);
+            $succeeded = $summaryOut['imported'] + $summaryOut['updated'] + $summaryOut['skipped'];
+            $unsuccessful = $summaryOut['failed'] + $summaryOut['needs_review'] + $summaryOut['email_conflict'];
+            $newStatus = ($succeeded === 0 && $unsuccessful > 0) ? 'failed' : 'completed';
+        } elseif ($importablePending > 0) {
+            // Importable rows still pending: uploaded but not started, or the
             // chain is between chunks. started_at (written when the step is
             // run) tells the two apart.
-            $newStatus = empty($step['started_at']) ? 'pending' : 'running';
-        } elseif (empty($step['started_at'])) {
-            // No importable rows left (e.g. every row was flagged invalid) but
-            // the step was never started: it is still pending until run.
-            $newStatus = 'pending';
+            $newStatus = $started ? 'running' : 'pending';
+        } elseif ($started) {
+            // Started, nothing left to claim, batch not finalised yet.
+            $newStatus = 'running';
         } else {
-            // Started and no pending/processing rows remain: the run reached a
-            // terminal state. The batch row distinguishes a clean finish from
-            // an engine abort/clear.
-            $summaryOut = $this->importResultSummary($summary);
-            if (in_array($batchStatus, ['completed', 'pending_review'], true)) {
-                $newStatus = 'completed';
-            } elseif (in_array($batchStatus, ['failed', 'abandoned', 'cleared'], true)) {
-                $newStatus = 'failed';
-            } else {
-                // Batch still 'running' but no rows left to claim: the chain
-                // finished its last chunk and has not written its terminal row
-                // yet. Report running; the next read settles it.
-                $newStatus = 'running';
-            }
+            // Never started and nothing importable (e.g. every row flagged
+            // invalid at validation): still pending until it is run.
+            $newStatus = 'pending';
         }
 
         $fields = [];
@@ -447,22 +530,88 @@ final class PackageService
             return $this->error('package_step_no_session', __('This import step has no staged session.', 'wicket-wp-importer'), 409);
         }
 
-        $batchId = Plugin::get_instance()->BatchProcessor()->startChainOnUploadBatch($sessionId);
+        $plugin = Plugin::get_instance();
+        $batchProcessor = $plugin->BatchProcessor();
+
+        // Single-chain guard: never schedule a second chain while one is
+        // queued or a worker holds claimed rows.
+        if ($batchProcessor->hasPendingChunk($sessionId) || $plugin->StagingTable()->isSessionRunning($sessionId)) {
+            return $this->error('package_step_running', __('This step is already queued or running.', 'wicket-wp-importer'), 409);
+        }
+
+        $batchId = $batchProcessor->startChainOnUploadBatch($sessionId);
+
+        // A failed step whose rows are still pending is re-runnable: re-open
+        // the batch and arm the chain again. Terminal rows are never re-run.
+        if ($batchId === null && $step['status'] === 'failed' && $batchProcessor->reopenFailedBatch($sessionId) !== null) {
+            $batchId = $batchProcessor->startChainOnUploadBatch($sessionId);
+            if ($batchId === null) {
+                // Another caller won the race after the re-open: put the batch
+                // back to failed so the step does not appear to run forever.
+                $batchProcessor->rollbackReopenedBatch($sessionId);
+            }
+        }
+
         if ($batchId === null) {
             return $this->error(
                 'package_step_run_unavailable',
-                __('No runnable upload batch exists for this step; it may have run already. Remove the step and upload a fresh file.', 'wicket-wp-importer'),
+                __('No runnable upload batch exists for this step; it may have run already or its session was cleared. Delete the step and add it again with a fresh file.', 'wicket-wp-importer'),
                 409
             );
         }
 
         $this->repository->updateStep((int) $step['id'], [
-            'status'     => 'running',
-            'batch_id'   => $batchId,
-            'started_at' => current_time('mysql', true),
+            'status'      => 'running',
+            'batch_id'    => $batchId,
+            'started_at'  => current_time('mysql', true),
+            'finished_at' => null,
         ]);
 
         return true;
+    }
+
+    /**
+     * True when a running import step can be re-armed: its batch is still
+     * 'running', nothing is queued and no worker holds claimed rows (a stalled
+     * chain after a wp-cron miss).
+     *
+     * @param array<string,mixed> $step
+     */
+    private function isImportStepResumable(array $step): bool
+    {
+        $sessionId = (string) ($step['session_id'] ?? '');
+        if ($sessionId === '') {
+            return false;
+        }
+
+        $plugin = Plugin::get_instance();
+        $batch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
+        if ((string) ($batch['status'] ?? '') !== 'running') {
+            return false;
+        }
+
+        return !$plugin->BatchProcessor()->hasPendingChunk($sessionId)
+            && !$plugin->StagingTable()->isSessionRunning($sessionId)
+            && $plugin->StagingTable()->countImportableInSession($sessionId) > 0;
+    }
+
+    /**
+     * Step types that are NOT import flows: executed by a registered handler
+     * (wicket_import_package_step_handlers) or reported by the wizard.
+     *
+     * @return list<string>
+     */
+    private function externalTypes(): array
+    {
+        $types = apply_filters('wicket_import_package_external_step_types', ['subscription', 'link']);
+        $types = is_array($types) ? $types : [];
+
+        $handlers = apply_filters('wicket_import_package_step_handlers', []);
+        if (is_array($handlers)) {
+            $types = array_merge($types, array_keys($handlers));
+        }
+
+        return array_values(array_unique(array_filter($types, 'is_string')));
     }
 
     /**

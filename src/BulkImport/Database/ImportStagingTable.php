@@ -659,11 +659,37 @@ class ImportStagingTable
     {
         global $wpdb;
         // 'pending'/'session_id' are literals (no user input), so no prepare needed.
+        // Sessions owned by an open package step are excluded: package steps are
+        // staged up front and serialized by the package runner, so they must not
+        // block the manual upload routes (and vice versa the manual gate must not
+        // hide them).
+        $notPackageOwned = $this->notPackageOwnedSql('session_id');
         $session_id = $wpdb->get_var(
-            "SELECT session_id FROM {$this->table_name} WHERE import_status = 'pending' AND validation_status IN ('valid', 'warning') LIMIT 1"
+            "SELECT session_id FROM {$this->table_name} WHERE import_status = 'pending' AND validation_status IN ('valid', 'warning'){$notPackageOwned} LIMIT 1"
         );
 
         return (is_string($session_id) && $session_id !== '') ? $session_id : null;
+    }
+
+    /**
+     * SQL fragment excluding sessions referenced by an open (pending/running)
+     * package step, or '' when the package-steps table does not exist yet
+     * (fresh install before createTables). Values are literals; no user input.
+     */
+    private function notPackageOwnedSql(string $column): string
+    {
+        global $wpdb;
+        $stepsTable = $wpdb->prefix . 'wicket_import_package_steps';
+        $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($stepsTable)));
+        if (!$exists) {
+            return '';
+        }
+
+        // 'failed' is included: a failed step whose rows are still pending is
+        // retryable (reopenFailedBatch), so its rows must not be expired or
+        // block manual uploads until the operator deletes the step or clears
+        // the session.
+        return " AND {$column} NOT IN (SELECT session_id FROM {$stepsTable} WHERE session_id IS NOT NULL AND status IN ('pending','running','failed'))";
     }
 
     /**
@@ -694,9 +720,14 @@ class ImportStagingTable
         global $wpdb;
         $ttlHours = max(1, $ttlHours);
 
+        // Rows owned by an open package step never expire: a package may be
+        // staged well before its steps run, and expiring its rows would make a
+        // later run silently import nothing.
+        $notPackageOwned = $this->notPackageOwnedSql('session_id');
+
         $affected = $wpdb->query(
             $wpdb->prepare(
-                "UPDATE {$this->table_name} SET import_status = 'expired', import_message = %s, processed_at = %s WHERE import_status = 'pending' AND created_at < %s",
+                "UPDATE {$this->table_name} SET import_status = 'expired', import_message = %s, processed_at = %s WHERE import_status = 'pending' AND created_at < %s{$notPackageOwned}",
                 sprintf('Session expired (auto, >%dh inactive)', $ttlHours),
                 $this->utcNowMysql(),
                 $this->staleCutoffUtc($ttlHours)
