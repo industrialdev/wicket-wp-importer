@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace WicketImporter\BulkImport;
 
+use WicketImporter\BulkImport\Subscriptions\RowResult;
 use WicketImporter\Services\Logger;
 use WicketImporter\WicketImporter as Plugin;
 
@@ -78,81 +79,122 @@ final class ImportPipeline
         $tally = ['checked' => 0, 'exact' => 0, 'partial' => 0, 'none' => 0, 'error' => 0];
 
         foreach ($rows as $row) {
-            $stagingId = (int) $row['id'];
-            $rowData = $this->decodeRawData($row);
-            $person = $this->extractPerson($rowData);
-
             $tally['checked']++;
 
-            // No extractable identity (extension did not map this row's columns):
-            // nothing to check; leave for runImport to surface as a failure.
-            if ($person === null) {
-                $tally['none']++;
-                continue;
-            }
+            $check = $this->checkRowConflict($row, $sessionId);
 
-            try {
-                $verdict = $this->personResolver->checkConflict($person, $rowData);
-            } catch (\Throwable $e) {
-                $this->logger->warning(
-                    'Conflict check threw for row; leaving untouched.',
-                    ['session_id' => $sessionId, 'row_id' => $stagingId, 'error' => $e->getMessage()]
-                );
-                $tally['error']++;
-                continue;
-            }
-
-            /**
-             * AD12: let extensions override or refine the conflict verdict.
-             * Receives the core classification and the row; returns a verdict
-             * of the same shape. OBA (Task 34) implements the 4-tier email +
-             * Bar ID check here. Default = core verdict unchanged.
-             *
-             * @param array  $verdict {match:'none'|'exact'|'partial', uuid:?string, existing:?array, message:?string}
-             * @param array  $rowData Original CSV row.
-             * @param string $sessionId
-             */
-            $verdict = apply_filters('wicket_import_check_conflict', $verdict, $rowData, $sessionId);
-
-            // Defensive: a misbehaving extension can return null/scalar from the
-            // filter. Without this guard, $verdict['match'] throws TypeError in
-            // PHP 8.0+ and aborts the whole batch (no row-level recovery).
-            if (!is_array($verdict)) {
-                $verdict = ['match' => 'none', 'uuid' => null, 'existing' => null];
-            }
-
-            $match = $verdict['match'] ?? 'none';
-            if ($match === 'exact' && !empty($verdict['uuid'])) {
-                $staging->updatePersonUuid($stagingId, (string) $verdict['uuid']);
-                $tally['exact']++;
-            } elseif ($match === 'partial') {
-                $existing = $verdict['existing'] ?? null;
-                $existingName = '';
-                if (is_array($existing)) {
-                    $attrs = $existing['attributes'] ?? [];
-                    $fullName = trim((string) ($attrs['given_name'] ?? '') . ' ' . (string) ($attrs['family_name'] ?? ''));
-                    if ($fullName !== '') {
-                        $existingName = ' (' . $fullName . ')';
-                    }
-                }
-                // D-OBA-1: an extension (OBA Task 34) may supply a custom
-                // skip reason via $verdict['message']; fall back to the core
-                // default when absent (backward-compatible).
-                $message = $verdict['message'] ?? sprintf(
-                    'Email %s already belongs to a different person%s.',
-                    $person['email'] ?? '',
-                    $existingName
-                );
-                $staging->updateImportResult($stagingId, 'email_conflict', $message);
-                $tally['partial']++;
-            } else {
-                $tally['none']++;
+            switch ($check['outcome']) {
+                case 'exact':
+                    $tally['exact']++;
+                    break;
+                case 'partial':
+                    $tally['partial']++;
+                    break;
+                case 'error':
+                    $tally['error']++;
+                    break;
+                default:
+                    // 'none' and 'no_identity' both count as "no match": the
+                    // row has nothing to merge onto.
+                    $tally['none']++;
+                    break;
             }
         }
 
         $this->logger->info('runConflictCheck complete.', array_merge(['session_id' => $sessionId], $tally));
 
         return $tally;
+    }
+
+    /**
+     * Classify ONE staged row against the MDP (read-only) and apply the
+     * pre-import staging effects (mdp_uuid for an exact match, email_conflict
+     * status for a partial one).
+     *
+     * Shared by the session-wide runConflictCheck() pre-pass (inline member
+     * /run) and the chunked member RowProcessor, so both execution modes
+     * reach the same verdict per row.
+     *
+     * @param array<string,mixed> $row Staged row.
+     *
+     * @return array{outcome:string, uuid:?string, message:?string} outcome is
+     *               one of exact | partial | none | no_identity | error.
+     */
+    public function checkRowConflict(array $row, string $sessionId): array
+    {
+        $staging = Plugin::get_instance()->StagingTable();
+        $stagingId = (int) $row['id'];
+        $rowData = $this->decodeRawData($row);
+        $person = $this->extractPerson($rowData);
+
+        // No extractable identity (extension did not map this row's columns):
+        // nothing to check; leave for processRow to surface as a failure.
+        if ($person === null) {
+            return ['outcome' => 'no_identity', 'uuid' => null, 'message' => null];
+        }
+
+        try {
+            $verdict = $this->personResolver->checkConflict($person, $rowData);
+        } catch (\Throwable $e) {
+            $this->logger->warning(
+                'Conflict check threw for row; leaving untouched.',
+                ['session_id' => $sessionId, 'row_id' => $stagingId, 'error' => $e->getMessage()]
+            );
+
+            return ['outcome' => 'error', 'uuid' => null, 'message' => null];
+        }
+
+        /**
+         * AD12: let extensions override or refine the conflict verdict.
+         * Receives the core classification and the row; returns a verdict
+         * of the same shape. OBA (Task 34) implements the 4-tier email +
+         * Bar ID check here. Default = core verdict unchanged.
+         *
+         * @param array  $verdict {match:'none'|'exact'|'partial', uuid:?string, existing:?array, message:?string}
+         * @param array  $rowData Original CSV row.
+         * @param string $sessionId
+         */
+        $verdict = apply_filters('wicket_import_check_conflict', $verdict, $rowData, $sessionId);
+
+        // Defensive: a misbehaving extension can return null/scalar from the
+        // filter. Without this guard, $verdict['match'] throws TypeError in
+        // PHP 8.0+ and aborts the whole batch (no row-level recovery).
+        if (!is_array($verdict)) {
+            $verdict = ['match' => 'none', 'uuid' => null, 'existing' => null];
+        }
+
+        $match = $verdict['match'] ?? 'none';
+        if ($match === 'exact' && !empty($verdict['uuid'])) {
+            $uuid = (string) $verdict['uuid'];
+            $staging->updatePersonUuid($stagingId, $uuid);
+
+            return ['outcome' => 'exact', 'uuid' => $uuid, 'message' => null];
+        }
+
+        if ($match === 'partial') {
+            $existing = $verdict['existing'] ?? null;
+            $existingName = '';
+            if (is_array($existing)) {
+                $attrs = $existing['attributes'] ?? [];
+                $fullName = trim((string) ($attrs['given_name'] ?? '') . ' ' . (string) ($attrs['family_name'] ?? ''));
+                if ($fullName !== '') {
+                    $existingName = ' (' . $fullName . ')';
+                }
+            }
+            // D-OBA-1: an extension (OBA Task 34) may supply a custom
+            // skip reason via $verdict['message']; fall back to the core
+            // default when absent (backward-compatible).
+            $message = $verdict['message'] ?? sprintf(
+                'Email %s already belongs to a different person%s.',
+                $person['email'] ?? '',
+                $existingName
+            );
+            $staging->updateImportResult($stagingId, 'email_conflict', $message);
+
+            return ['outcome' => 'partial', 'uuid' => null, 'message' => (string) $message];
+        }
+
+        return ['outcome' => 'none', 'uuid' => null, 'message' => null];
     }
 
     /**
@@ -205,7 +247,6 @@ final class ImportPipeline
 
         $plugin = Plugin::get_instance();
         $staging = $plugin->StagingTable();
-        $adapter = $plugin->ImportAdapter();
         $importableCount = $staging->countImportableInSession($sessionId);
 
         if ($importableCount > WICKET_IMPORT_INLINE_MAX_ROWS) {
@@ -259,159 +300,11 @@ final class ImportPipeline
 
         foreach ($rows as $row) {
             $stagingId = (int) $row['id'];
-            $rowData = $this->decodeRawData($row);
             $tally['total']++;
 
-            // Track whether the MDP person was touched in the current row's
-            // pipeline. Set true after PersonResolver->resolve() returns
-            // RESOLVED (Scenario A create OR Scenario B merge). Used by the
-            // post-RESOLVED failure branches (12.7 WP_Error, adapter failed,
-            // per-row exception) to mark the row 'needs_review' instead of
-            // 'failed' — a touched MDP person + a missing/stale WP
-            // membership is exactly the orphan situation an admin must
-            // address manually, not a row that the pipeline can safely
-            // re-process on its own.
-            $personTouched = false;
-
-            try {
-                $person = $this->extractPerson($rowData);
-                if ($person === null) {
-                    $staging->updateImportResult(
-                        $stagingId,
-                        'failed',
-                        'Could not extract person identity from row (no email).'
-                    );
-                    $tally['failed']++;
-                    continue;
-                }
-
-                $resolution = $this->personResolver->resolve($person, $rowData, $stagingId);
-                $personTouched = ($resolution->status === PersonResolutionResult::STATUS_RESOLVED);
-
-                switch ($resolution->status) {
-                    case PersonResolutionResult::STATUS_RESOLVED:
-                        $uuid = (string) $resolution->uuid;
-                        $mdpEntry = is_array($resolution->person)
-                            ? $resolution->person
-                            : ['id' => $uuid];
-                        // MemberData's contract is FLAT keys (first_name, last_name,
-                        // email) per its own docblock — ImportAdapter reads those
-                        // directly (resolveUserId, buildMapping). PersonResolver hands
-                        // back the MDP entry shape (id + attributes) which would leave
-                        // every flat key as null and break WP user + CPT seeding.
-                        // Merge the flat identity (from extractPerson) with the MDP
-                        // entry; flat wins because it's what the contract requires,
-                        // and id/attributes are preserved for hook consumers (12.6 / 12.8)
-                        // that want the full MDP payload.
-                        // B11: array_merge gives the SECOND argument precedence.
-                        // The contract requires the flat identity (first_name /
-                        // last_name / email) to win for ImportAdapter's WP-user
-                        // and CPT seeding, so merge $mdpEntry FIRST and the flat
-                        // identity SECOND (the original arg order was inverted).
-                        $personEntry = array_merge(
-                            $mdpEntry,
-                            [
-                                'first_name' => (string) ($person['first_name'] ?? ''),
-                                'last_name'  => (string) ($person['last_name'] ?? ''),
-                                'email'      => (string) ($person['email'] ?? ''),
-                            ]
-                        );
-                        $hadUuid = !empty($row['mdp_uuid']);
-
-                        // 12.6: notify extensions that an MDP person is now resolved
-                        // (created or merged). 4-arg signature mirrors 12.8 (post-
-                        // membership_create) for consistency so extensions can rely
-                        // on the same (uuid, person, row, stagingId) shape across
-                        // the lifecycle.
-                        do_action('wicket_import_post_person_resolved', $uuid, $personEntry, $rowData, $stagingId);
-
-                        // 12.7: extension returns the tier post ID, or WP_Error
-                        // to skip the row with an error reason. Default = 0 (no
-                        // extension override); ImportAdapter treats tier=0 as a
-                        // failed row with a precise reason downstream.
-                        // WP_Error here is a needs_review, not a failed: the
-                        // person is already created/merged in the MDP and a
-                        // tier-resolution failure means the row cannot be
-                        // re-run safely without admin intervention.
-                        $tierResult = apply_filters('wicket_import_resolve_membership_tier', 0, $rowData);
-                        if (is_wp_error($tierResult)) {
-                            $staging->updateImportResult(
-                                $stagingId,
-                                'needs_review',
-                                sprintf('Tier resolution failed: %s', $tierResult->get_error_message())
-                            );
-                            $tally['needs_review']++;
-                            break;
-                        }
-                        $tierId = (int) $tierResult;
-
-                        $memberData = new MemberData(
-                            $uuid,
-                            $personEntry,
-                            $rowData,
-                            $tierId,
-                            $stagingId
-                        );
-
-                        $staging->updatePersonUuid($stagingId, $uuid);
-                        $adapterResult = $adapter->create($memberData);
-
-                        if ($adapterResult->isCreated()) {
-                            // Scenario A (create) -> 'imported'. Scenario B (merge,
-                            // mdp_uuid was set by runConflictCheck on entry) -> 'updated'.
-                            $status = $hadUuid ? 'updated' : 'imported';
-                            $staging->updateImportResult($stagingId, $status);
-                            if ($status === 'imported') {
-                                $tally['imported']++;
-                            } else {
-                                $tally['updated']++;
-                            }
-                        } elseif ($adapterResult->isSkipped()) {
-                            $staging->updateImportResult($stagingId, 'skipped', $adapterResult->message);
-                            $tally['skipped']++;
-                        } else {
-                            // Adapter returned a non-skipped, non-created
-                            // failure after the MDP person was touched. Mark
-                            // needs_review so an admin can address the
-                            // orphaned person + missing WP membership.
-                            $staging->updateImportResult($stagingId, 'needs_review', $adapterResult->message);
-                            $tally['needs_review']++;
-                        }
-                        break;
-
-                    case PersonResolutionResult::STATUS_EMAIL_CONFLICT:
-                        $staging->updateImportResult($stagingId, 'email_conflict', $resolution->message);
-                        $tally['conflicts']++;
-                        break;
-
-                    case PersonResolutionResult::STATUS_SKIPPED_ACTIVE_MEMBERSHIP:
-                        $staging->updateImportResult($stagingId, 'skipped_active_membership', $resolution->message);
-                        $tally['skipped']++;
-                        break;
-
-                    case PersonResolutionResult::STATUS_FAILED:
-                    default:
-                        $staging->updateImportResult($stagingId, 'failed', $resolution->message);
-                        $tally['failed']++;
-                        break;
-                }
-            } catch (\Throwable $e) {
-                // Per-row isolation: a thrown exception in one row's pipeline
-                // must not halt the batch. If the person was already touched
-                // (resolve returned RESOLVED before the throw), the row lands
-                // as needs_review — the orphan concern is the same as the
-                // adapter-failed branch. Pre-resolve throws land as failed
-                // because no person was touched.
-                $status = $personTouched ? 'needs_review' : 'failed';
-                $tallyKey = $personTouched ? 'needs_review' : 'failed';
-                $this->logger->error(sprintf('runImport row threw; marking %s and continuing.', $status), [
-                    'session_id' => $sessionId,
-                    'row_id'     => $stagingId,
-                    'error'      => $e->getMessage(),
-                ]);
-                $staging->updateImportResult($stagingId, $status, sprintf('Pipeline exception: %s', $e->getMessage()));
-                $tally[$tallyKey]++;
-            }
+            $result = $this->processRow($row, $sessionId);
+            $staging->updateImportResult($stagingId, $result->status, $result->message);
+            $this->tallyOutcome($tally, $result->status);
         }
 
         $duration = round(microtime(true) - $started, 3);
@@ -426,6 +319,173 @@ final class ImportPipeline
         ]);
 
         return ['summary' => $tally, 'duration_sec' => $duration];
+    }
+
+    /**
+     * Destructive per-row work for the member flow: resolve the person in the
+     * MDP, resolve the tier, create the membership, and return the terminal
+     * outcome WITHOUT writing it to staging (the caller persists it).
+     *
+     * Shared by runImport() (inline /run) and MemberRowProcessor (Action
+     * Scheduler chunked member runs), so both execution modes apply the exact
+     * same status mapping and orphan-protection rule.
+     *
+     * Per-row isolation: a throw is caught here and mapped to needs_review
+     * when the MDP person was already touched (the orphan case an admin must
+     * review), failed otherwise.
+     *
+     * @param array<string,mixed> $row Staged row (id, raw_data JSON, mdp_uuid, ...).
+     *
+     * @return RowResult Status is one of imported | updated | skipped |
+     *                 needs_review | failed | email_conflict |
+     *                 skipped_active_membership.
+     */
+    public function processRow(array $row, string $sessionId): RowResult
+    {
+        $plugin = Plugin::get_instance();
+        $staging = $plugin->StagingTable();
+        $adapter = $plugin->ImportAdapter();
+
+        $stagingId = (int) ($row['id'] ?? 0);
+        $rowData = $this->decodeRawData($row);
+
+        // Whether the MDP person was touched in this row's pipeline. Set true
+        // after PersonResolver->resolve() returns RESOLVED (Scenario A create
+        // OR Scenario B merge). A post-RESOLVED failure marks the row
+        // needs_review instead of failed: the person exists in the MDP and a
+        // re-run would not be safe without admin review.
+        $personTouched = false;
+
+        try {
+            $person = $this->extractPerson($rowData);
+            if ($person === null) {
+                return RowResult::failed('Could not extract person identity from row (no email).');
+            }
+
+            $resolution = $this->personResolver->resolve($person, $rowData, $stagingId);
+            $personTouched = ($resolution->status === PersonResolutionResult::STATUS_RESOLVED);
+
+            switch ($resolution->status) {
+                case PersonResolutionResult::STATUS_RESOLVED:
+                    $uuid = (string) $resolution->uuid;
+                    $mdpEntry = is_array($resolution->person)
+                        ? $resolution->person
+                        : ['id' => $uuid];
+                    // MemberData's contract is FLAT keys (first_name, last_name,
+                    // email) per its own docblock — ImportAdapter reads those
+                    // directly (resolveUserId, buildMapping). PersonResolver hands
+                    // back the MDP entry shape (id + attributes) which would leave
+                    // every flat key as null and break WP user + CPT seeding.
+                    // B11: array_merge gives the SECOND argument precedence. The
+                    // contract requires the flat identity to win, so merge
+                    // $mdpEntry FIRST and the flat identity SECOND.
+                    $personEntry = array_merge(
+                        $mdpEntry,
+                        [
+                            'first_name' => (string) ($person['first_name'] ?? ''),
+                            'last_name'  => (string) ($person['last_name'] ?? ''),
+                            'email'      => (string) ($person['email'] ?? ''),
+                        ]
+                    );
+                    $hadUuid = !empty($row['mdp_uuid']);
+
+                    // 12.6: notify extensions that an MDP person is now resolved
+                    // (created or merged). 4-arg signature mirrors 12.8.
+                    do_action('wicket_import_post_person_resolved', $uuid, $personEntry, $rowData, $stagingId);
+
+                    // 12.7: extension returns the tier post ID, or WP_Error to
+                    // skip the row with an error reason. Default = 0 (no
+                    // extension override); ImportAdapter treats tier=0 as a
+                    // failed row with a precise reason downstream. WP_Error
+                    // here is a needs_review, not a failed: the person is
+                    // already created/merged in the MDP.
+                    $tierResult = apply_filters('wicket_import_resolve_membership_tier', 0, $rowData);
+                    if (is_wp_error($tierResult)) {
+                        return RowResult::withStatus(
+                            'needs_review',
+                            sprintf('Tier resolution failed: %s', $tierResult->get_error_message())
+                        );
+                    }
+                    $tierId = (int) $tierResult;
+
+                    $memberData = new MemberData(
+                        $uuid,
+                        $personEntry,
+                        $rowData,
+                        $tierId,
+                        $stagingId
+                    );
+
+                    $staging->updatePersonUuid($stagingId, $uuid);
+                    $adapterResult = $adapter->create($memberData);
+
+                    if ($adapterResult->isCreated()) {
+                        // Scenario A (create) -> 'imported'. Scenario B (merge,
+                        // mdp_uuid was set by the conflict check on entry) -> 'updated'.
+                        return RowResult::withStatus($hadUuid ? 'updated' : 'imported');
+                    }
+
+                    if ($adapterResult->isSkipped()) {
+                        return RowResult::skipped((string) $adapterResult->message);
+                    }
+
+                    // Adapter returned a non-skipped, non-created failure after
+                    // the MDP person was touched: needs_review.
+                    return RowResult::withStatus('needs_review', (string) $adapterResult->message);
+
+                case PersonResolutionResult::STATUS_EMAIL_CONFLICT:
+                    return RowResult::withStatus('email_conflict', (string) $resolution->message);
+
+                case PersonResolutionResult::STATUS_SKIPPED_ACTIVE_MEMBERSHIP:
+                    return RowResult::withStatus('skipped_active_membership', (string) $resolution->message);
+
+                case PersonResolutionResult::STATUS_FAILED:
+                default:
+                    return RowResult::failed((string) $resolution->message);
+            }
+        } catch (\Throwable $e) {
+            // Per-row isolation: a thrown exception in one row's pipeline must
+            // not halt the batch. Post-resolve throws land as needs_review;
+            // pre-resolve throws as failed (no person was touched).
+            $status = $personTouched ? RowResult::STATUS_NEEDS_REVIEW : RowResult::STATUS_FAILED;
+            $this->logger->error(sprintf('Import row threw; marking %s and continuing.', $status), [
+                'session_id' => $sessionId,
+                'row_id'     => $stagingId,
+                'error'      => $e->getMessage(),
+            ]);
+
+            return RowResult::withStatus($status, sprintf('Pipeline exception: %s', $e->getMessage()));
+        }
+    }
+
+    /**
+     * Fold one row's terminal status into the runImport summary tally.
+     *
+     * @param array<string,int> $tally
+     */
+    private function tallyOutcome(array &$tally, string $status): void
+    {
+        switch ($status) {
+            case 'imported':
+                $tally['imported']++;
+                break;
+            case 'updated':
+                $tally['updated']++;
+                break;
+            case 'skipped':
+            case 'skipped_active_membership':
+                $tally['skipped']++;
+                break;
+            case 'needs_review':
+                $tally['needs_review']++;
+                break;
+            case 'email_conflict':
+                $tally['conflicts']++;
+                break;
+            default:
+                $tally['failed']++;
+                break;
+        }
     }
 
     // ---------------------------------------------------------------------

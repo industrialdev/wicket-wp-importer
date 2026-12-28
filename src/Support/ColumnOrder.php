@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace WicketImporter\Support;
 
+use WicketImporter\BulkImport\Flows;
 use WicketImporter\ValueObjects\ColumnDefinition;
 
 /**
@@ -198,6 +199,37 @@ final class ColumnOrder
         // Apply client presentation overrides (label + order). No-op when an
         // extension hooks neither filter. See applyClientOverrides().
         return self::applyClientOverrides($columns);
+    }
+
+    /**
+     * Resolve the column contract for an import flow.
+     *
+     * The single place that answers "which columns does flow X read?" for
+     * every consumer (upload routes, CSV templates, exports). Each non-member
+     * flow has its own registration filter and core default set; those sets
+     * bypass the member presentation overrides (labels/order) for the same
+     * reason the cheque set does: the presentation filters describe the member
+     * import and would mislabel foreign columns.
+     *
+     * @return list<ColumnDefinition>
+     */
+    public static function flowColumns(string $flow): array
+    {
+        switch ($flow) {
+            case Flows::CHEQUE:
+                $columns = apply_filters('wicket_import_cheque_columns', DefaultColumns::cheque(), ['context' => 'cheque']);
+                break;
+            case Flows::ORG:
+                $columns = apply_filters('wicket_import_org_columns', DefaultColumns::org(), ['context' => 'org']);
+                break;
+            case Flows::BUNDLE:
+                $columns = apply_filters('wicket_import_bundle_columns', DefaultColumns::bundle(), ['context' => 'bundle']);
+                break;
+            default:
+                return self::resolvedColumns('bulk');
+        }
+
+        return is_array($columns) ? array_values($columns) : [];
     }
 
     /**

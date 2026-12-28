@@ -105,6 +105,14 @@ final class WicketImporter
             $logger
         );
         $batchProcessor = new BulkImport\Subscriptions\BatchProcessor($chequeRowProcessor, $logger);
+        $pipeline = new BulkImport\ImportPipeline($logger, $person_resolver);
+
+        // Flow dispatch for the chunked engine: the cheque processor stays the
+        // constructor default; the member / org / bundle flows plug in here so
+        // a batch's import_flow picks its RowProcessor.
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::MEMBER, new BulkImport\Flows\MemberRowProcessor($pipeline));
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::ORG, new BulkImport\Flows\OrgRowProcessor($logger));
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::BUNDLE, new BulkImport\Flows\BundleRowProcessor($logger));
 
         $this->instances = [
             'Logger'         => $logger,
@@ -115,7 +123,7 @@ final class WicketImporter
             'ImportAdapter'  => new BulkImport\ImportAdapter(),
             'MdpClient'      => $mdp_client,
             'PersonResolver' => $person_resolver,
-            'Pipeline'       => new BulkImport\ImportPipeline($logger, $person_resolver),
+            'Pipeline'       => $pipeline,
             'BatchProcessor' => $batchProcessor,
         ];
 
@@ -123,6 +131,7 @@ final class WicketImporter
         new Admin\ImportAdminPage();
         new Assets();
         new BulkImport\Rest\UploadController();
+        new BulkImport\Rest\PackageController();
         new Mapping\MappingSettings();
 
         // Phase 4: Lockbox answers the bundle-renewal filters fired by

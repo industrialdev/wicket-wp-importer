@@ -138,6 +138,8 @@ class DbInstaller
 
         $staged_table = $wpdb->prefix . 'wicket_import_staged_records';
         $batches_table = $wpdb->prefix . 'wicket_import_batches';
+        $packages_table = $wpdb->prefix . 'wicket_import_packages';
+        $package_steps_table = $wpdb->prefix . 'wicket_import_package_steps';
         $collate = $wpdb->get_charset_collate();
 
         $staged_sql = "CREATE TABLE {$staged_table} (
@@ -205,9 +207,48 @@ class DbInstaller
   KEY idx_created_at (created_at)
 ) {$collate};";
 
+        $packages_sql = "CREATE TABLE {$packages_table} (
+  id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  package_id char(36) NOT NULL,
+  name varchar(255) NOT NULL DEFAULT '',
+  status varchar(30) NOT NULL DEFAULT 'pending',
+  created_by_user_id bigint(20) unsigned NOT NULL DEFAULT 0,
+  metadata longtext DEFAULT NULL,
+  created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at datetime DEFAULT NULL,
+  finished_at datetime DEFAULT NULL,
+  PRIMARY KEY  (id),
+  UNIQUE KEY uniq_package_id (package_id),
+  KEY idx_status (status),
+  KEY idx_created_at (created_at)
+) {$collate};";
+
+        $package_steps_sql = "CREATE TABLE {$package_steps_table} (
+  id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  package_id char(36) NOT NULL,
+  step_type varchar(40) NOT NULL,
+  label varchar(255) NOT NULL DEFAULT '',
+  position int(11) NOT NULL DEFAULT 0,
+  status varchar(30) NOT NULL DEFAULT 'pending',
+  session_id char(36) DEFAULT NULL,
+  batch_id char(36) DEFAULT NULL,
+  depends_on longtext DEFAULT NULL,
+  config longtext DEFAULT NULL,
+  result_summary longtext DEFAULT NULL,
+  created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  started_at datetime DEFAULT NULL,
+  finished_at datetime DEFAULT NULL,
+  PRIMARY KEY  (id),
+  KEY idx_package (package_id),
+  KEY idx_session (session_id),
+  KEY idx_batch (batch_id)
+) {$collate};";
+
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         dbDelta($staged_sql);
         dbDelta($batches_sql);
+        dbDelta($packages_sql);
+        dbDelta($package_steps_sql);
     }
 
     /**

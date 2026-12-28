@@ -68,6 +68,153 @@ final class DefaultColumns
     }
 
     /**
+     * Core's organization-membership column set (flow 'org').
+     *
+     * Mirrors the header contract wicket-wp-memberships' Import_Controller
+     * reads for organization memberships (Organization_Membership_UUID,
+     * Organization_UUID, Membership_Tier_UUID, ...). Column keys are the
+     * snake_case canonical form; the parser's alias-aware header matching
+     * accepts the legacy Mixed_Case spellings without an alias list.
+     *
+     * Dates carry only a required check: real MDP exports use more than one
+     * date spelling, so the row adapter parses them (Utilities::get_mdp_day_*)
+     * and fails the row with a precise message instead of the strict
+     * YYYY-MM-DD validator rejecting a whole file at upload.
+     *
+     * @return list<ColumnDefinition>
+     */
+    public static function org(): array
+    {
+        return [
+            new ColumnDefinition(
+                key: 'organization_membership_uuid',
+                label: __('Organization Membership UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+                dedup: true,
+            ),
+            new ColumnDefinition(
+                key: 'organization_uuid',
+                label: __('Organization UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'membership_tier_uuid',
+                label: __('Membership Tier UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'membership_owner_uuid',
+                label: __('Membership Owner UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'organization',
+                label: __('Organization', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'organization_identifying_number',
+                label: __('Organization Identifying Number', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'max_assignments',
+                label: __('Max Assignments', 'wicket-wp-importer'),
+                aliases: ['membership_seats'],
+                validators: [['type' => 'numeric']],
+            ),
+            new ColumnDefinition(
+                key: 'starts_at',
+                label: __('Starts At', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'ends_at',
+                label: __('Ends At', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'expires_at',
+                label: __('Expires At', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'previous_external_id',
+                label: __('Previous External ID', 'wicket-wp-importer'),
+            ),
+        ];
+    }
+
+    /**
+     * Core's bundle column set (flow 'bundle').
+     *
+     * Mirrors the header contract Bundle_Import_Controller reads: the bundle's
+     * MDP UUID, name, the wicket_mship_bcfg config post ID, the owning org and
+     * owner UUIDs, and the explicit date window.
+     *
+     * @return list<ColumnDefinition>
+     */
+    public static function bundle(): array
+    {
+        return [
+            new ColumnDefinition(
+                key: 'membership_bundle_uuid',
+                label: __('Membership Bundle UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+                dedup: true,
+            ),
+            new ColumnDefinition(
+                key: 'name',
+                label: __('Name', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'bundle_config_id',
+                label: __('Bundle Config ID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required'], ['type' => 'numeric']],
+            ),
+            new ColumnDefinition(
+                key: 'organization_uuid',
+                label: __('Organization UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'owner_uuid',
+                label: __('Owner UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'starts_at',
+                label: __('Starts At', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'ends_at',
+                label: __('Ends At', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'expires_at',
+                label: __('Expires At', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'external_id',
+                label: __('External ID', 'wicket-wp-importer'),
+            ),
+        ];
+    }
+
+    /**
      * The baseline bulk-import column set.
      *
      * @return list<ColumnDefinition>

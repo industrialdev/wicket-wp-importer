@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WicketImporter\BulkImport\Subscriptions;
 
 use WicketImporter\BulkImport\Database\ImportStagingTable;
+use WicketImporter\BulkImport\Flows;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\CsvStorage;
 use WicketImporter\Support\Json;
@@ -57,6 +58,23 @@ final class BatchProcessor
     ) {}
 
     /**
+     * Per-flow RowProcessors registered at plugin setup. A batch's
+     * import_flow picks its processor; the constructor-injected one is the
+     * default (the cheque flow, and the fallback when a flow has none).
+     *
+     * @var array<string,RowProcessor>
+     */
+    private array $flowProcessors = [];
+
+    /**
+     * Register the RowProcessor that owns one flow's per-row work.
+     */
+    public function registerRowProcessor(string $flow, RowProcessor $processor): void
+    {
+        $this->flowProcessors[$flow] = $processor;
+    }
+
+    /**
      * Extra chunks allowed beyond the expected chunk count before the
      * self-perpetuating chain is aborted (22.3). Guards against a runaway
      * loop where rows never reach a terminal status.
@@ -101,7 +119,7 @@ final class BatchProcessor
             $totalRows,
             \current_time('mysql', true),
             \current_time('Ymd-Hi'),
-            $flow === 'cheque' ? 'cheque' : 'member'
+            in_array($flow, Flows::all(), true) ? $flow : Flows::MEMBER
         ));
 
         $this->logger?->info('Batch run started.', [
@@ -740,7 +758,9 @@ final class BatchProcessor
         $claimed = $staging->claimChunk($sessionId, $chunkSize);
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
-        $batchLabel = (string) (($this->getBatchBySession($sessionId) ?: [])['batch_label'] ?? '');
+        $batch = $this->getBatchBySession($sessionId) ?: [];
+        $batchLabel = (string) ($batch['batch_label'] ?? '');
+        $flow = (string) ($batch['import_flow'] ?? Flows::MEMBER);
 
         if ($claimed === false) {
             $this->logger?->error('claimChunk reported a DB error; failing the batch closed.', [
@@ -752,10 +772,10 @@ final class BatchProcessor
         }
 
         if ($claimed === 0) {
-            // No importable rows remain: Phase 1 is done. Land the batch in
-            // pending_review so the Review UI arms the Phase 2 gate. The inline
-            // member path keeps 'completed' (finishRunBySession); this is the
-            // cheque/AS path only.
+            // No importable rows remain: Phase 1 is done. The cheque flow lands
+            // the batch in pending_review so the Review UI arms the Phase 2
+            // gate; every other flow (member / org / bundle) has no review
+            // gate and lands completed, like the inline member path.
             //
             // WWID-2437 guard: a clear/abandon that raced this already-scheduled
             // chunk finalized the batch ('cleared'/'abandoned'). The chunk must
@@ -765,17 +785,21 @@ final class BatchProcessor
                 return;
             }
 
-            // WWID-2629: Phase 1 is the last automated moment a membership is
-            // touched, so surface posts left without an MDP external_id here —
-            // otherwise the collision/failed flags only show up in wc-logs when
-            // someone greps for them, and the MDP shows no "Managed Externally"
-            // link with no signal at all.
-            $this->logExternalIdFlagSummary();
+            $extra = ['phase1_completed_at' => \current_time('mysql', true)];
+            $finalStatus = 'completed';
 
-            $this->finishRun($batchId, 'pending_review', $this->tally($sessionId, $staging), [
-                'phase1_completed_at' => \current_time('mysql', true),
-                'conflicting_roles' => $this->conflictingRolesJson($sessionId, $staging),
-            ]);
+            if ($flow === Flows::CHEQUE) {
+                // WWID-2629: Phase 1 is the last automated moment a membership is
+                // touched, so surface posts left without an MDP external_id here —
+                // otherwise the collision/failed flags only show up in wc-logs when
+                // someone greps for them, and the MDP shows no "Managed Externally"
+                // link with no signal at all.
+                $this->logExternalIdFlagSummary();
+                $finalStatus = 'pending_review';
+                $extra['conflicting_roles'] = $this->conflictingRolesJson($sessionId, $staging);
+            }
+
+            $this->finishRun($batchId, $finalStatus, $this->tally($sessionId, $staging), $extra);
 
             return;
         }
@@ -787,7 +811,7 @@ final class BatchProcessor
                 // adapters can stamp _batch_id on orders/subscriptions without
                 // widening the generic RowProcessor interface.
                 $row['_batch_label'] = $batchLabel;
-                $result = $this->processRow($row);
+                $result = $this->processRow($row, $flow);
                 $staging->updateImportResult($stagingId, $result->status, $result->message);
                 if ($result->orderId !== null) {
                     $staging->updateOrderId($stagingId, $result->orderId);
@@ -810,20 +834,22 @@ final class BatchProcessor
     }
 
     /**
-     * Delegate one row to the injected RowProcessor. Returns the RowProcessor's
-     * outcome (status + optional order_id + message) for processChunk to apply.
-     * With no RowProcessor configured the row fails closed (the engine was
-     * constructed without an adapter).
+     * Delegate one row to the RowProcessor registered for the batch's flow
+     * (falling back to the constructor-injected default). Returns the
+     * processor's outcome (status + optional order_id + message) for
+     * processChunk to apply. With no processor configured the row fails closed
+     * (the engine was constructed without an adapter).
      *
      * @param array<string,mixed> $row Staged row.
      */
-    private function processRow(array $row): RowResult
+    private function processRow(array $row, string $flow = Flows::MEMBER): RowResult
     {
-        if ($this->rowProcessor === null) {
+        $processor = $this->flowProcessors[$flow] ?? $this->rowProcessor;
+        if ($processor === null) {
             return RowResult::failed('No row processor configured for this batch.');
         }
 
-        return $this->rowProcessor->process($row);
+        return $processor->process($row);
     }
 
     /**
