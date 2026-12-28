@@ -107,6 +107,37 @@ class OrderCreator
             }
         }
 
+        /*
+         * A cheque number that already carries an order for this member must
+         * never fund a second one. The On-Hold guard above only sees orders
+         * awaiting payment, so a re-uploaded file after run 1 was reconciled
+         * passes it. Scoped to the member because one cheque number can
+         * legitimately fund rows for several members on a firm payment.
+         * Check-then-create is not atomic across processes; same caveat as
+         * the On-Hold guard.
+         */
+        $checkId = trim((string) ($data->row['check_id'] ?? ''));
+        if ($checkId !== '' && $userId > 0 && function_exists('wc_get_orders')) {
+            $existingChequeOrders = wc_get_orders([
+                'customer_id' => $userId,
+                'limit'       => 1,
+                'return'      => 'objects',
+                'meta_query'  => [
+                    [
+                        'key'   => '_wicket_import_check_id',
+                        'value' => $checkId,
+                    ],
+                ],
+            ]);
+            if (is_array($existingChequeOrders) && $existingChequeOrders !== []) {
+                return OrderResult::failed(sprintf(
+                    'Cheque #%s already has order #%d; row skipped so a payment never matches two orders.',
+                    $checkId,
+                    (int) $existingChequeOrders[0]->get_id()
+                ));
+            }
+        }
+
         // The customer must be on the order at creation: wc_create_order fires
         // woocommerce_new_order, and the base plugin's org auto-assign hook
         // resolves the org from the order's customer -- falling back to the
@@ -123,6 +154,11 @@ class OrderCreator
         // bulk and manual (Story 13) orders group under the same _batch_id key.
         if ($batchLabel !== null && $batchLabel !== '') {
             $order->update_meta_data('_batch_id', $batchLabel);
+        }
+
+        // Lookup key for the duplicate-cheque guard above.
+        if ($checkId !== '') {
+            $order->update_meta_data('_wicket_import_check_id', $checkId);
         }
 
         // WWID-3150: order creation runs outside wp-admin, so core's admin
