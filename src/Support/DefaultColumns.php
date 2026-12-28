@@ -321,15 +321,25 @@ final class DefaultColumns
                 dedup: true,
                 aliases: ['email address', 'email_address', 'e-mail', 'e mail', 'mail'],
             ),
-            // Optional bundle link for a member row: when present, ImportAdapter
-            // creates the membership THROUGH that bundle (bundle dates/status,
-            // bundle subscription line item) instead of standalone. Mirrors the
-            // memberships Import_Controller's Membership_Bundle_UUID column.
-            new ColumnDefinition(
-                key: 'membership_bundle_uuid',
-                label: __('Membership Bundle UUID', 'wicket-wp-importer'),
-            ),
         ];
+    }
+
+    /**
+     * Optional bundle-link column accepted by the member flow, kept OUT of the
+     * baseline set so existing templates, validation tables and CSV exports
+     * keep their exact column positions. UploadStager appends it to the member
+     * column set at parse time (the parser only keeps registered columns), so a
+     * CSV carrying Membership_Bundle_UUID is accepted; rows without the header
+     * never produce the column in exports (ColumnOrder appends unregistered row
+     * keys only when present). When present, ImportAdapter creates the
+     * membership through that bundle.
+     */
+    public static function memberBundleLink(): ColumnDefinition
+    {
+        return new ColumnDefinition(
+            key: 'membership_bundle_uuid',
+            label: __('Membership Bundle UUID', 'wicket-wp-importer'),
+        );
     }
 
     /**

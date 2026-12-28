@@ -7,6 +7,7 @@ namespace WicketImporter\BulkImport;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\ColumnOrder;
 use WicketImporter\Support\CsvStorage;
+use WicketImporter\Support\DefaultColumns;
 use WicketImporter\ValueObjects\ColumnDefinition;
 use WicketImporter\ValueObjects\ParseResult;
 use WicketImporter\ValueObjects\ValidationResult;
@@ -54,6 +55,11 @@ final class UploadStager
     ): array|WP_Error {
         $plugin = Plugin::get_instance();
         $columns = ColumnOrder::flowColumns($flow);
+        if ($flow === Flows::MEMBER) {
+            // Optional bundle-link header: accepted at parse time without
+            // changing the member template/export column set.
+            $columns[] = DefaultColumns::memberBundleLink();
+        }
 
         // Concurrency gate: reject with 409 until the prior session is cleared
         // (DELETE /session/{id}) or finishes. Package steps opt out because the

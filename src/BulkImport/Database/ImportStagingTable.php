@@ -672,23 +672,17 @@ class ImportStagingTable
     }
 
     /**
-     * SQL fragment excluding sessions referenced by an open (pending/running)
-     * package step, or '' when the package-steps table does not exist yet
-     * (fresh install before createTables). Values are literals; no user input.
+     * SQL fragment excluding sessions referenced by an open package step
+     * (pending, running or failed-with-rows-to-retry). The package tables are
+     * created by the DB migration, which plugin_setup runs before any request
+     * reaches staging queries (admin, CLI, REST or cron). Values are literals;
+     * no user input.
      */
     private function notPackageOwnedSql(string $column): string
     {
         global $wpdb;
         $stepsTable = $wpdb->prefix . 'wicket_import_package_steps';
-        $exists = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($stepsTable)));
-        if (!$exists) {
-            return '';
-        }
 
-        // 'failed' is included: a failed step whose rows are still pending is
-        // retryable (reopenFailedBatch), so its rows must not be expired or
-        // block manual uploads until the operator deletes the step or clears
-        // the session.
         return " AND {$column} NOT IN (SELECT session_id FROM {$stepsTable} WHERE session_id IS NOT NULL AND status IN ('pending','running','failed'))";
     }
 

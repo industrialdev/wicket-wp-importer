@@ -90,7 +90,12 @@ final class WicketImporter
             return;
         }
 
-        if (is_admin() || (defined('WP_CLI') && WP_CLI)) {
+        // Run the schema check on every request when the stored DB version
+        // lags the plugin's (REST-only and cron requests never reach wp-admin,
+        // so a fresh deploy would otherwise query missing tables). Keeps the
+        // admin/CLI path unchanged.
+        $schemaDrift = get_option('wicket_import_db_version') !== WICKET_IMPORT_DB_VERSION;
+        if ($schemaDrift || is_admin() || (defined('WP_CLI') && WP_CLI)) {
             BulkImport\Database\DbInstaller::checkSchemaVersion();
         }
 

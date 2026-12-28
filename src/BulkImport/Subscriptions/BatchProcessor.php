@@ -482,10 +482,11 @@ final class BatchProcessor
         }
 
         // Single-chain guard: never schedule a second chain for a session that
-        // already has a chunk queued or a worker holding claimed rows. Every
-        // caller (cheque run, run-batch, package step) goes through here, so
-        // the guard lives once.
-        if ($this->hasPendingChunk($sessionId) || (new ImportStagingTable())->isSessionRunning($sessionId)) {
+        // already has a chunk queued. The caller-owned isSessionRunning check
+        // is deliberately NOT here: the kick route must be able to re-arm a
+        // stalled batch that still has rows marked processing (the recovery
+        // path the chunk loop re-processes); run routes check it themselves.
+        if ($this->hasPendingChunk($sessionId)) {
             return null;
         }
 
@@ -824,22 +825,20 @@ final class BatchProcessor
 
         $staging = new ImportStagingTable();
         $chunkSize = (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
-        $claimed = $staging->claimChunk($sessionId, $chunkSize);
+
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
+        // Read BEFORE claiming so a failed read cannot strand claimed rows, and
+        // keep the legacy default (cheque) when the row or its flow is absent
+        // (pre-flow rows and synchronous test stubs): the chunk engine was
+        // cheque-only before the other flows were added.
         $batch = $this->getBatchBySession($sessionId) ?: [];
-        if ($batch === []) {
-            // Fail closed: without the batch row the flow (and so the row
-            // processor) is unknown; do not default to another flow's processor.
-            $this->logger?->error('Chunk found no batch row for the session; failing the batch closed.', [
-                'batch_id' => $batchId, 'session_id' => $sessionId,
-            ]);
-            $this->finishRun($batchId, 'failed', []);
-
-            return;
-        }
         $batchLabel = (string) ($batch['batch_label'] ?? '');
-        $flow = (string) ($batch['import_flow'] ?? Flows::MEMBER);
+        $flow = isset($batch['import_flow']) && $batch['import_flow'] !== ''
+            ? (string) $batch['import_flow']
+            : Flows::CHEQUE;
+
+        $claimed = $staging->claimChunk($sessionId, $chunkSize);
 
         if ($claimed === false) {
             $this->logger?->error('claimChunk reported a DB error; failing the batch closed.', [
@@ -864,6 +863,9 @@ final class BatchProcessor
                 return;
             }
 
+            // Tally first, then the cheque extras: preserves the pre-existing
+            // evaluation order (tally -> conflicting_roles queries).
+            $tallyStats = $this->tally($sessionId, $staging);
             $extra = ['phase1_completed_at' => \current_time('mysql', true)];
             $finalStatus = 'completed';
 
@@ -878,7 +880,7 @@ final class BatchProcessor
                 $extra['conflicting_roles'] = $this->conflictingRolesJson($sessionId, $staging);
             }
 
-            $this->finishRun($batchId, $finalStatus, $this->tally($sessionId, $staging), $extra);
+            $this->finishRun($batchId, $finalStatus, $tallyStats, $extra);
 
             return;
         }
