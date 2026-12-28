@@ -828,6 +828,16 @@ final class BatchProcessor
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
         $batch = $this->getBatchBySession($sessionId) ?: [];
+        if ($batch === []) {
+            // Fail closed: without the batch row the flow (and so the row
+            // processor) is unknown; do not default to another flow's processor.
+            $this->logger?->error('Chunk found no batch row for the session; failing the batch closed.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId,
+            ]);
+            $this->finishRun($batchId, 'failed', []);
+
+            return;
+        }
         $batchLabel = (string) ($batch['batch_label'] ?? '');
         $flow = (string) ($batch['import_flow'] ?? Flows::MEMBER);
 

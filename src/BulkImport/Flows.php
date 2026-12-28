@@ -13,16 +13,19 @@ namespace WicketImporter\BulkImport;
  * gate. Kept in one class so the upload routes, the batch engine, the flow
  * guards and the package runner cannot drift apart on string literals.
  *
- *   member  person -> MDP person -> membership CPT (the original flow)
- *   org     organization membership row -> membership CPT (existing MDP org
- *           membership UUID referenced from the CSV)
- *   bundle  membership bundle row -> bundle CPT + dates + resync
- *   cheque  lockbox bulk renewal (order + subscription, Phase 1 -> review ->
- *           Phase 2). The only flow whose batch lands in `pending_review`.
+ *   member      person -> MDP person -> membership CPT (onboarding flow)
+ *   individual  MDP individual membership export row (existing membership UUID
+ *               + tier UUID + explicit dates) -> membership CPT
+ *   org         organization membership row -> membership CPT (existing MDP org
+ *               membership UUID referenced from the CSV)
+ *   bundle      membership bundle row -> bundle CPT + dates + resync
+ *   cheque      lockbox bulk renewal (order + subscription, Phase 1 -> review ->
+ *               Phase 2). The only flow whose batch lands in `pending_review`.
  */
 final class Flows
 {
     public const MEMBER = 'member';
+    public const INDIVIDUAL = 'individual';
     public const CHEQUE = 'cheque';
     public const ORG = 'org';
     public const BUNDLE = 'bundle';
@@ -34,7 +37,7 @@ final class Flows
      */
     public static function all(): array
     {
-        return [self::MEMBER, self::ORG, self::BUNDLE, self::CHEQUE];
+        return [self::MEMBER, self::INDIVIDUAL, self::ORG, self::BUNDLE, self::CHEQUE];
     }
 
     /**
@@ -45,7 +48,7 @@ final class Flows
      */
     public static function packageImportFlows(): array
     {
-        return [self::MEMBER, self::ORG, self::BUNDLE];
+        return [self::MEMBER, self::INDIVIDUAL, self::ORG, self::BUNDLE];
     }
 
     public static function isPackageImportFlow(string $flow): bool

@@ -534,6 +534,17 @@ final class UploadController
     {
         $sessionId = (string) ($request['id'] ?? '');
 
+        // A session owned by an open package step is cleared by removing the
+        // step first (DELETE /import/package/{id}/step/{step_id}), so the step
+        // cannot be left pointing at a wiped session.
+        if ((new \WicketImporter\BulkImport\Package\PackageRepository())->hasOpenStepForSession($sessionId)) {
+            return $this->error(
+                'package_managed_session',
+                __('This session belongs to an import package step. Delete the package step first, then clear the session.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
         // WWID-2437 peer review: an abandoned re-clear FORCES the order
         // cleanup engine-side (that is its only job in the admin UI). A
         // machine-facing DELETE must not inherit that force silently: it

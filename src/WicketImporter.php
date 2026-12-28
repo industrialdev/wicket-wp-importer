@@ -111,6 +111,7 @@ final class WicketImporter
         // constructor default; the member / org / bundle flows plug in here so
         // a batch's import_flow picks its RowProcessor.
         $batchProcessor->registerRowProcessor(BulkImport\Flows::MEMBER, new BulkImport\Flows\MemberRowProcessor($pipeline));
+        $batchProcessor->registerRowProcessor(BulkImport\Flows::INDIVIDUAL, new BulkImport\Flows\IndividualRowProcessor($logger));
         $batchProcessor->registerRowProcessor(BulkImport\Flows::ORG, new BulkImport\Flows\OrgRowProcessor($logger));
         $batchProcessor->registerRowProcessor(BulkImport\Flows::BUNDLE, new BulkImport\Flows\BundleRowProcessor($logger));
 

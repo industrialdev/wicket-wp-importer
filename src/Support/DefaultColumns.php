@@ -68,6 +68,75 @@ final class DefaultColumns
     }
 
     /**
+     * Core's individual-membership export column set (flow 'individual').
+     *
+     * Mirrors the header contract the memberships plugin's Import_Controller
+     * reads for individual memberships (Person_Membership_UUID, Person_UUID,
+     * Membership_Tier_UUID, explicit dates, optional bundle UUID). This is the
+     * export/migration shape: the membership already exists in the MDP. The
+     * 'member' flow remains the onboarding shape (person identity, tier from an
+     * extension hook, dates from the tier config).
+     *
+     * @return list<ColumnDefinition>
+     */
+    public static function individual(): array
+    {
+        return [
+            new ColumnDefinition(
+                key: 'person_membership_uuid',
+                label: __('Person Membership UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+                dedup: true,
+            ),
+            new ColumnDefinition(
+                key: 'person_uuid',
+                label: __('Person UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'membership_tier_uuid',
+                label: __('Membership Tier UUID', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'membership_type',
+                label: __('Membership Type', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'starts_at',
+                label: __('Starts At', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'ends_at',
+                label: __('Ends At', 'wicket-wp-importer'),
+                required: true,
+                validators: [['type' => 'required']],
+            ),
+            new ColumnDefinition(
+                key: 'expires_at',
+                label: __('Expires At', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'membership_bundle_uuid',
+                label: __('Membership Bundle UUID', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'previous_external_id',
+                label: __('Previous External ID', 'wicket-wp-importer'),
+            ),
+            new ColumnDefinition(
+                key: 'skip_approval',
+                label: __('Skip Approval', 'wicket-wp-importer'),
+            ),
+        ];
+    }
+
+    /**
      * Core's organization-membership column set (flow 'org').
      *
      * Mirrors the header contract wicket-wp-memberships' Import_Controller

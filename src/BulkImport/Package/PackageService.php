@@ -37,11 +37,18 @@ use WP_REST_Request;
 final class PackageService
 {
     /**
-     * Default type-level dependencies: members belong to bundles, so a
-     * package that contains a bundle step runs every bundle step before any
-     * member step.
+     * Default type-level dependencies, applied only when a step of the required
+     * type exists in the same package (so a package without bundles is
+     * unaffected). Mirrors the migration order: bundles and orgs before
+     * members, members before subscription import, subscriptions before
+     * linking. Override with wicket_import_package_type_dependencies.
      */
-    private const DEFAULT_TYPE_DEPENDENCIES = ['member' => ['bundle']];
+    private const DEFAULT_TYPE_DEPENDENCIES = [
+        'member' => ['bundle'],
+        'individual' => ['bundle'],
+        'subscription' => ['bundle', 'org', 'individual', 'member'],
+        'link' => ['bundle', 'org', 'individual', 'member', 'subscription'],
+    ];
 
     public function __construct(private readonly PackageRepository $repository) {}
 
@@ -148,6 +155,16 @@ final class PackageService
             'session_id' => $sessionId,
             'batch_id'   => $batchId,
         ]);
+
+        if ($step === [] || empty($step['id'])) {
+            // The insert failed after staging: clean up the staged session so
+            // it does not linger as an orphan.
+            if ($sessionId !== null) {
+                Plugin::get_instance()->StagingTable()->deleteSession($sessionId);
+            }
+
+            return $this->error('package_step_create_failed', __('The step could not be stored.', 'wicket-wp-importer'), 500);
+        }
 
         $this->log('Import package step added.', [
             'package_id' => $packageId,
@@ -327,6 +344,10 @@ final class PackageService
      */
     public function deleteStep(string $packageId, int $stepId): array|WP_Error
     {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
         $steps = $this->syncSteps($packageId);
         $step = $this->findStep($steps, $stepId);
         if ($step === null) {
@@ -378,6 +399,10 @@ final class PackageService
         $steps = $this->syncSteps($packageId);
         $step = $this->findStep($steps, $stepId);
         if ($step === null) {
+            if ($this->repository->getPackage($packageId) === null) {
+                return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+            }
+
             return $this->error('package_step_not_found', __('Import package step not found.', 'wicket-wp-importer'), 404);
         }
         if (Flows::isPackageImportFlow($step['step_type'])) {
@@ -476,20 +501,30 @@ final class PackageService
             $summaryOut = $this->importResultSummary($summary);
             $newStatus = 'failed';
         } elseif (in_array($batchStatus, ['completed', 'pending_review'], true)) {
-            // The run finished. A run where nothing succeeded and something
-            // failed is a failed step (it must not unblock dependent steps).
+            // The run finished. A run where nothing succeeded is a failed step:
+            // an all-invalid or all-failed file must not unblock dependents.
             $summaryOut = $this->importResultSummary($summary);
             $succeeded = $summaryOut['imported'] + $summaryOut['updated'] + $summaryOut['skipped'];
-            $unsuccessful = $summaryOut['failed'] + $summaryOut['needs_review'] + $summaryOut['email_conflict'];
-            $newStatus = ($succeeded === 0 && $unsuccessful > 0) ? 'failed' : 'completed';
+            $newStatus = $succeeded === 0 ? 'failed' : 'completed';
         } elseif ($importablePending > 0) {
             // Importable rows still pending: uploaded but not started, or the
             // chain is between chunks. started_at (written when the step is
             // run) tells the two apart.
             $newStatus = $started ? 'running' : 'pending';
         } elseif ($started) {
-            // Started, nothing left to claim, batch not finalised yet.
-            $newStatus = 'running';
+            // Started, nothing importable and nothing processing, batch still
+            // 'running'. If no chunk is queued the chain is dead (e.g. the
+            // stale-claim reaper drained claimed rows to needs_review after a
+            // fatal): finalise the batch so the step leaves 'running'.
+            if (!$plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
+                $plugin->BatchProcessor()->finishRunBySession($sessionId, 'completed');
+                $summary = $plugin->StagingTable()->getImportSummary($sessionId);
+                $summaryOut = $this->importResultSummary($summary);
+                $succeeded = $summaryOut['imported'] + $summaryOut['updated'] + $summaryOut['skipped'];
+                $newStatus = $succeeded === 0 ? 'failed' : 'completed';
+            } else {
+                $newStatus = 'running';
+            }
         } else {
             // Never started and nothing importable (e.g. every row flagged
             // invalid at validation): still pending until it is run.
@@ -627,8 +662,10 @@ final class PackageService
         $handler = is_array($handlers) ? ($handlers[$step['step_type']] ?? null) : null;
 
         $this->repository->updateStep((int) $step['id'], [
-            'status'     => 'running',
-            'started_at' => current_time('mysql', true),
+            'status'         => 'running',
+            'started_at'     => current_time('mysql', true),
+            'finished_at'    => null,
+            'result_summary' => null,
         ]);
 
         if (!is_callable($handler)) {
@@ -660,13 +697,16 @@ final class PackageService
 
         // A handler that returns an outcome settles the step now; null means
         // it started async work and the wizard reports completion later.
+        // An unrecognised status fails CLOSED: a handler typo must not unblock
+        // dependent steps.
         if (is_array($result) && isset($result['status'])) {
-            $status = in_array($result['status'], ['completed', 'failed', 'skipped'], true)
-                ? (string) $result['status']
-                : 'completed';
+            $rawStatus = (string) $result['status'];
+            $valid = in_array($rawStatus, ['completed', 'failed', 'skipped'], true);
             $this->repository->updateStep((int) $step['id'], [
-                'status'         => $status,
-                'result_summary' => is_array($result['summary'] ?? null) ? $result['summary'] : null,
+                'status'         => $valid ? $rawStatus : 'failed',
+                'result_summary' => is_array($result['summary'] ?? null)
+                    ? $result['summary']
+                    : ($valid ? null : ['message' => sprintf('Handler returned invalid status "%s".', $rawStatus)]),
                 'finished_at'    => current_time('mysql', true),
             ]);
         }
@@ -688,12 +728,12 @@ final class PackageService
             $computed = 'pending';
         } elseif (in_array('running', $statuses, true)) {
             $computed = 'in_progress';
-        } elseif (in_array('pending', $statuses, true)) {
-            $computed = in_array('completed', $statuses, true) || in_array('failed', $statuses, true)
-                ? 'in_progress'
-                : 'pending';
         } elseif (in_array('failed', $statuses, true)) {
+            // A failed step halts advance(), so later pending steps cannot run:
+            // the package is failed until the operator retries or removes it.
             $computed = 'failed';
+        } elseif (in_array('pending', $statuses, true)) {
+            $computed = in_array('completed', $statuses, true) ? 'in_progress' : 'pending';
         } else {
             // Every step is completed or skipped.
             $computed = 'completed';
@@ -701,9 +741,11 @@ final class PackageService
 
         if ($computed !== (string) $package['status']) {
             $fields = ['status' => $computed];
-            if (in_array($computed, ['completed', 'failed'], true)) {
-                $fields['finished_at'] = current_time('mysql', true);
-            }
+            // Terminal states stamp finished_at; a reopen (retry, new step)
+            // clears it so the package does not look finished while in progress.
+            $fields['finished_at'] = in_array($computed, ['completed', 'failed'], true)
+                ? current_time('mysql', true)
+                : null;
             $this->repository->updatePackage((string) $package['package_id'], $fields);
         }
 
@@ -760,6 +802,11 @@ final class PackageService
         $typeDeps = apply_filters('wicket_import_package_type_dependencies', self::DEFAULT_TYPE_DEPENDENCIES);
         if (is_array($typeDeps)) {
             foreach ((array) ($typeDeps[$step['step_type']] ?? []) as $requiredType) {
+                // A type never depends on itself: a same-type requirement would
+                // block every pair of steps of that type forever.
+                if ($requiredType === $step['step_type']) {
+                    continue;
+                }
                 foreach ($steps as $candidate) {
                     if ((int) $candidate['id'] !== (int) $step['id'] && $candidate['step_type'] === $requiredType) {
                         $deps[] = (int) $candidate['id'];

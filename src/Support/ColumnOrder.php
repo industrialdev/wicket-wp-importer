@@ -222,6 +222,9 @@ final class ColumnOrder
             case Flows::ORG:
                 $columns = apply_filters('wicket_import_org_columns', DefaultColumns::org(), ['context' => 'org']);
                 break;
+            case Flows::INDIVIDUAL:
+                $columns = apply_filters('wicket_import_individual_columns', DefaultColumns::individual(), ['context' => 'individual']);
+                break;
             case Flows::BUNDLE:
                 $columns = apply_filters('wicket_import_bundle_columns', DefaultColumns::bundle(), ['context' => 'bundle']);
                 break;

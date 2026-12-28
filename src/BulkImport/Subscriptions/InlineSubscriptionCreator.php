@@ -44,7 +44,7 @@ final class InlineSubscriptionCreator
 
     public function __construct(private readonly ?Logger $logger = null)
     {
-        add_action('wicket_import_create_subscription', [$this, 'create'], 10, 4);
+        add_action('wicket_import_create_subscription', [$this, 'create'], 10, 5);
     }
 
     /**
@@ -52,14 +52,24 @@ final class InlineSubscriptionCreator
      *
      * Hooked on `wicket_import_create_subscription`.
      *
-     * @param int   $membershipPostId wicket_membership CPT post ID.
-     * @param int   $userId           WP user ID the membership was created for.
-     * @param array $row              Original CSV row.
-     * @param int   $stagingId        Staged row ID (0 when the caller had none);
-     *                                the created subscription ID is written back
-     *                                onto the staged row for the results CSV.
+     * Two shapes:
+     *  - context 'member' (default): the inline member-flow subscription: pending,
+     *    manual renewal, no next-payment date. Existing behaviour.
+     *  - context 'renewal_placeholder': the membership-export flows (org,
+     *    individual) placeholder subscription, mirroring the memberships
+     *    controller's createSubscriptionForRenewal(): active, next payment on
+     *    ends_at (skipped for form-flow tiers), end on expires_at, linked to the
+     *    membership through wicket_assign_subscription_to_membership().
+     *
+     * @param int    $membershipPostId wicket_membership CPT post ID.
+     * @param int    $userId           WP user ID the membership was created for.
+     * @param array  $row              Original CSV row.
+     * @param int    $stagingId        Staged row ID (0 when the caller had none);
+     *                                 the created subscription ID is written back
+     *                                 onto the staged row for the results CSV.
+     * @param string $context          'member' (default) or 'renewal_placeholder'.
      */
-    public function create(int $membershipPostId, int $userId, array $row = [], int $stagingId = 0): void
+    public function create(int $membershipPostId, int $userId, array $row = [], int $stagingId = 0, string $context = 'member'): void
     {
         if (!function_exists('wcs_create_subscription') || !class_exists('WC_Subscriptions_Product')) {
             $this->logger?->warning('Inline subscription creator skipped: WCS not available.', [
@@ -74,6 +84,12 @@ final class InlineSubscriptionCreator
                 'membership_post_id' => $membershipPostId,
                 'user_id'            => $userId,
             ]);
+
+            return;
+        }
+
+        if ($context === 'renewal_placeholder') {
+            $this->createRenewalPlaceholder($membershipPostId, $userId, $stagingId);
 
             return;
         }
@@ -217,6 +233,129 @@ final class InlineSubscriptionCreator
             'subscription_id'    => $subscriptionId,
             'start'              => $start,
             'end'                => $end,
+        ]);
+    }
+
+    /**
+     * Canonical placeholder subscription for an imported ACTIVE membership on a
+     * subscription-renewal tier (the membership-export flows). Mirrors
+     * Import_Controller::createSubscriptionForRenewal(): active status, next
+     * payment on ends_at (skipped for form-flow tiers), end on expires_at (+1s
+     * when equal), product line, totals, membership link via
+     * wicket_assign_subscription_to_membership(), import order note.
+     */
+    private function createRenewalPlaceholder(int $membershipPostId, int $userId, int $stagingId): void
+    {
+        $existing = (int) get_post_meta($membershipPostId, self::SUBSCRIPTION_META_KEY, true);
+        if ($existing > 0) {
+            $this->recordSubscriptionOnStagingRow($stagingId, [$existing]);
+
+            return;
+        }
+
+        $tierPostId = (int) get_post_meta($membershipPostId, 'membership_tier_post_id', true);
+        if ($tierPostId <= 0 || !class_exists(\Wicket_Memberships\Membership_Tier::class)) {
+            $this->logger?->warning('Renewal placeholder skipped: no tier on membership.', [
+                'membership_post_id' => $membershipPostId,
+            ]);
+
+            return;
+        }
+
+        $tier = new \Wicket_Memberships\Membership_Tier($tierPostId);
+        $products = $tier->get_products_data();
+        $products = is_array($products) ? $products : [];
+        if ($products === []) {
+            $this->logger?->warning('Renewal placeholder skipped: tier has no linked product.', [
+                'membership_post_id' => $membershipPostId,
+                'tier_post_id'       => $tierPostId,
+            ]);
+
+            return;
+        }
+
+        $entry = $products[0];
+        $variationId = (int) ($entry['variation_id'] ?? 0);
+        $productId = $variationId > 0 ? $variationId : (int) ($entry['product_id'] ?? 0);
+        $productId = (int) apply_filters('wicket_subscription_renewal_product_tier_filter', $productId);
+
+        $product = function_exists('wc_get_product') ? wc_get_product($productId) : false;
+        if (!$product instanceof \WC_Product) {
+            $this->logger?->warning('Renewal placeholder skipped: product could not be loaded.', [
+                'membership_post_id' => $membershipPostId,
+                'product_id'         => $productId,
+            ]);
+
+            return;
+        }
+
+        $config = $tier->get_config();
+        $periodData = $config ? $config->get_period_data() : [];
+        $billingPeriod = (string) ($periodData['period_type'] ?? '');
+        if ($billingPeriod === '') {
+            $billingPeriod = $this->billingForProduct($productId)[0];
+        }
+
+        $start = $this->date((string) get_post_meta($membershipPostId, 'membership_starts_at', true));
+        $ends = $this->date((string) get_post_meta($membershipPostId, 'membership_ends_at', true));
+        $expires = $this->date((string) (get_post_meta($membershipPostId, 'membership_expires_at', true) ?: get_post_meta($membershipPostId, 'membership_ends_at', true)));
+
+        $sub = wcs_create_subscription([
+            'customer_id'      => $userId,
+            'billing_period'   => $billingPeriod,
+            'billing_interval' => 1,
+            'start_date'       => $start,
+        ]);
+
+        if (is_wp_error($sub)) {
+            $this->logger?->error('Renewal placeholder creation failed.', [
+                'membership_post_id' => $membershipPostId,
+                'error'              => $sub->get_error_message(),
+            ]);
+
+            return;
+        }
+
+        // Status first: Woo Subscriptions recalculates dates on status change.
+        $sub->update_status('active');
+
+        $isFormFlow = (int) get_post_meta($membershipPostId, 'membership_next_tier_form_page_id', true) > 0
+            && !get_post_meta($membershipPostId, 'membership_next_tier_subscription_renewal', true);
+
+        $dates = ['end' => $expires];
+        if ($isFormFlow) {
+            $sub->delete_date('next_payment');
+        } else {
+            $dates['next_payment'] = $ends;
+            if ($ends !== '' && $ends === $expires) {
+                // Keep end strictly after next_payment.
+                $dates['end'] = date('Y-m-d H:i:s', strtotime($expires . ' +1 second'));
+            }
+        }
+        $sub->update_dates($dates);
+
+        $sub->add_product($product);
+        $this->stampOrgUuid($sub, $membershipPostId);
+        $sub->calculate_totals();
+        $sub->save();
+
+        $subscriptionId = (int) $sub->get_id();
+
+        if (class_exists(\Wicket_Memberships\Utilities::class)) {
+            (new \Wicket_Memberships\Utilities())->wicket_assign_subscription_to_membership($subscriptionId, $membershipPostId);
+        }
+
+        update_post_meta($membershipPostId, 'membership_subscription_id', $subscriptionId);
+        update_post_meta($membershipPostId, self::SUBSCRIPTION_META_KEY, $subscriptionId);
+        $this->recordSubscriptionOnStagingRow($stagingId, [$subscriptionId]);
+
+        if (method_exists($sub, 'add_order_note')) {
+            $sub->add_order_note('This subscription was created on import. No order was created as no payment was received. It may be used for renewal depending upon the Tier renewal option.');
+        }
+
+        $this->logger?->info('Renewal placeholder subscription created.', [
+            'membership_post_id' => $membershipPostId,
+            'subscription_id'    => $subscriptionId,
         ]);
     }
 

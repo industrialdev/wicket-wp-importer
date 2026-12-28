@@ -25,6 +25,35 @@ final class PackageRepository
         global $wpdb;
         $this->packagesTable = $wpdb->prefix . 'wicket_import_packages';
         $this->stepsTable = $wpdb->prefix . 'wicket_import_package_steps';
+
+        $this->ensureSchema();
+    }
+
+    /**
+     * Self-heal the schema when the package tables have not been created yet.
+     * checkSchemaVersion() normally runs on admin/CLI loads; a REST-only
+     * request right after a deploy would otherwise hit missing tables.
+     */
+    private function ensureSchema(): void
+    {
+        if (get_option('wicket_import_db_version') === WICKET_IMPORT_DB_VERSION) {
+            return;
+        }
+
+        if (class_exists(\WicketImporter\BulkImport\Database\DbInstaller::class)) {
+            \WicketImporter\BulkImport\Database\DbInstaller::checkSchemaVersion();
+        }
+    }
+
+    /**
+     * True when the package steps table exists (false on an install that has
+     * not run the DB migration yet).
+     */
+    private function stepsTableExists(): bool
+    {
+        global $wpdb;
+
+        return (bool) $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($this->stepsTable)));
     }
 
     /**
@@ -162,7 +191,7 @@ final class PackageRepository
                 'result_summary' => null,
                 'created_at'     => current_time('mysql', true),
             ],
-            ['%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s']
+            ['%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s']
         );
 
         $stepId = (int) $wpdb->insert_id;
@@ -255,17 +284,21 @@ final class PackageRepository
 
     /**
      * True when this session belongs to a package step that has not finished
-     * (pending or running). Used by the kick route so a package-driven session
-     * is resumed by the package runner, never by a manual kick that would
-     * bypass the step's dependencies.
+     * (pending, running or failed-with-rows-to-retry). Used by the run, kick and
+     * session-delete routes so a package-driven session is driven by the package
+     * runner, never manually.
      */
     public function hasOpenStepForSession(string $sessionId): bool
     {
         global $wpdb;
 
+        if (!$this->stepsTableExists()) {
+            return false;
+        }
+
         $count = (int) $wpdb->get_var(
             $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$this->stepsTable} WHERE session_id = %s AND status IN ('pending','running')",
+                "SELECT COUNT(*) FROM {$this->stepsTable} WHERE session_id = %s AND status IN ('pending','running','failed')",
                 $sessionId
             )
         );

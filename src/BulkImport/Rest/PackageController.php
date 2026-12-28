@@ -122,7 +122,7 @@ final class PackageController
     public function handleCreate(WP_REST_Request $request)
     {
         $params = $this->jsonParams($request);
-        $name = trim((string) ($params['name'] ?? ''));
+        $name = $this->cleanText($params['name'] ?? '', 255);
         if ($name === '') {
             return $this->error('package_name_required', __('A package name is required.', 'wicket-wp-importer'), 400);
         }
@@ -203,7 +203,7 @@ final class PackageController
             $packageId,
             $type,
             [
-                'label'      => (string) ($params['label'] ?? ''),
+                'label'      => $this->cleanText($params['label'] ?? '', 255),
                 'depends_on' => $dependsOn,
                 'config'     => $config,
             ],
@@ -296,6 +296,16 @@ final class PackageController
         $params = $request->get_json_params();
 
         return is_array($params) ? $params : [];
+    }
+
+    /**
+     * Sanitize a text field and bound its length to the column size.
+     */
+    private function cleanText(mixed $value, int $maxLength): string
+    {
+        $text = sanitize_text_field((string) $value);
+
+        return mb_substr($text, 0, $maxLength);
     }
 
     /**
