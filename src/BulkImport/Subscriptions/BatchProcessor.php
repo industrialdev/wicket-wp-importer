@@ -52,6 +52,12 @@ final class BatchProcessor
      */
     public const CHUNK_HOOK = 'wicket_import_process_chunk';
 
+    /**
+     * Why a session's run may not start or continue (see fileStateBlock()).
+     */
+    public const FILE_NOT_READY = 'file_not_ready';
+    public const FILE_STATE_UNREADABLE = 'file_state_unreadable';
+
     public function __construct(
         private readonly ?RowProcessor $rowProcessor = null,
         private readonly ?Logger $logger = null,
@@ -481,6 +487,11 @@ final class BatchProcessor
             return null;
         }
 
+        // A streaming session whose file is still being read must not start a chain.
+        if ($this->fileStateBlock($batch) !== null) {
+            return null;
+        }
+
         // Single-chain guard: never schedule a second chain for a session that
         // already has a chunk queued. The caller-owned isSessionRunning check
         // is deliberately NOT here: the kick route must be able to re-arm a
@@ -878,6 +889,21 @@ final class BatchProcessor
         // time budget and pause. Every other flow keeps the defaults below.
         $profile = $this->profileFor($flow);
 
+        // File-ready guard: claim no row while a streaming session's file is still
+        // being read. The chunk ends and the chain stops; a run or kick starts it again
+        // once the file is ready. A session without file_state (cheque, member and every
+        // legacy session) is never refused. If the batch row itself could not be read the
+        // flow is unknown and the chunk takes the existing path, where claimChunk fails
+        // closed on a database error.
+        $block = $this->fileStateBlock($batch === [] ? null : $batch, false, $profile !== null);
+        if ($block !== null) {
+            $this->logger?->warning('The file of this session is not ready; ending the chain without claiming rows.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'reason' => $block,
+            ]);
+
+            return;
+        }
+
         // Reschedule cap (22.3): the chain must terminate within the expected
         // chunk count plus a small headroom. Past it, rows are not reaching a
         // terminal status; abort instead of looping forever. A flow with a
@@ -1009,6 +1035,62 @@ final class BatchProcessor
             $finished > 0 ? 1 : $attempt + 1,
             max(0, $profile->pauseSeconds())
         );
+    }
+
+    /**
+     * Whether a session's file is ready for a run to start or continue.
+     *
+     * A streaming ingest writes the session's rows as 'pending' and 'valid' before it
+     * has read the whole file, so only this guard keeps a half-loaded file from being
+     * claimed. It returns null when the run may go ahead, or the reason it may not:
+     * FILE_NOT_READY (file_state is uploading, ingesting or failed) or
+     * FILE_STATE_UNREADABLE (the batch row could not be read and the flow needs the
+     * guard).
+     *
+     * Only a streaming session (file_state set) or a flow with a ChunkProfile is
+     * guarded. A batch row without the file_state column, or with a NULL value, is a
+     * legacy session and counts as ready, so the cheque and member flows never see a
+     * refusal. A database read error fails closed only when the caller knows the flow
+     * needs the guard: with an unread batch row the flow is otherwise unknown.
+     *
+     * @param array<string,mixed>|null $batch      The session's batch row, or null when there is none or the read failed.
+     * @param bool                     $readFailed True when the batch read ended in a database error.
+     * @param bool                     $guardedFlow True when the flow has a ChunkProfile.
+     */
+    public function fileStateBlock(?array $batch, bool $readFailed = false, bool $guardedFlow = false): ?string
+    {
+        if ($batch === null) {
+            return $readFailed && $guardedFlow ? self::FILE_STATE_UNREADABLE : null;
+        }
+
+        $state = $batch['file_state'] ?? null;
+        if ($state === null || $state === '' || $state === 'ready') {
+            return null;
+        }
+
+        return self::FILE_NOT_READY;
+    }
+
+    /**
+     * Read a session's batch row and decide whether its file is ready for a step of
+     * the given flow. See fileStateBlock().
+     */
+    public function fileBlockForSession(string $sessionId, string $flow): ?string
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        $readFailed = $batch === null && (string) ($wpdb->last_error ?? '') !== '';
+
+        return $this->fileStateBlock($batch, $readFailed, $this->flowHasProfile($flow));
+    }
+
+    /**
+     * True when the row processor of the flow implements ChunkProfile.
+     */
+    public function flowHasProfile(string $flow): bool
+    {
+        return $this->profileFor($flow) !== null;
     }
 
     /**

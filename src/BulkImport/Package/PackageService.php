@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WicketImporter\BulkImport\Package;
 
 use WicketImporter\BulkImport\Flows;
+use WicketImporter\BulkImport\Subscriptions\BatchProcessor;
 use WicketImporter\BulkImport\UploadStager;
 use WicketImporter\WicketImporter as Plugin;
 use WP_Error;
@@ -177,6 +178,71 @@ final class PackageService
         $package['created_step_id'] = (int) $step['id'];
 
         return $package;
+    }
+
+    /**
+     * Reserve a streaming import step before any row is staged (the hold).
+     *
+     * A streaming ingest can run for minutes. If the step row were written after the
+     * ingest, the session would be unprotected while it runs: the upload gate and the
+     * 24-hour session expiry find a session only through an open step row. This method
+     * creates the step row first, with the session ID that the ingest will use, so the
+     * existing open-step lookup protects the session from the first row. The ingest
+     * then creates the batch row with file_state 'uploading' and stages the rows.
+     *
+     * If the ingest cannot start, the caller removes the row with releaseStreamingStep().
+     *
+     * @param array<string,mixed> $params label, depends_on and config, as for addStep().
+     *
+     * @return array{step: array<string,mixed>, session_id: string}|WP_Error
+     */
+    public function reserveStreamingStep(string $packageId, string $type, array $params): array|WP_Error
+    {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $type = trim($type);
+        if (!Flows::isPackageImportFlow($type)) {
+            return $this->error('package_step_invalid_type', sprintf('"%s" is not an import flow, so it has no file to stream.', $type), 400);
+        }
+
+        $label = trim((string) ($params['label'] ?? ''));
+        $dependsOn = array_values(array_unique(array_map('intval', (array) ($params['depends_on'] ?? []))));
+        $existingIds = array_map(static fn (array $s): int => (int) $s['id'], $this->repository->getSteps($packageId));
+        foreach ($dependsOn as $depId) {
+            if (!in_array($depId, $existingIds, true)) {
+                return $this->error(
+                    'package_step_invalid_dependency',
+                    sprintf('depends_on references step %d, which is not a step of this package.', $depId),
+                    400
+                );
+            }
+        }
+
+        $sessionId = wp_generate_uuid4();
+        $step = $this->repository->addStep($packageId, [
+            'step_type'  => $type,
+            'label'      => $label !== '' ? $label : $type,
+            'depends_on' => $dependsOn,
+            'config'     => is_array($params['config'] ?? null) ? $params['config'] : [],
+            'session_id' => $sessionId,
+            'batch_id'   => null,
+        ]);
+
+        if ($step === [] || empty($step['id'])) {
+            return $this->error('package_step_create_failed', __('The step could not be stored.', 'wicket-wp-importer'), 500);
+        }
+
+        return ['step' => $step, 'session_id' => $sessionId];
+    }
+
+    /**
+     * Remove a step that reserveStreamingStep() created, when its ingest could not start.
+     */
+    public function releaseStreamingStep(string $packageId, int $stepId): void
+    {
+        $this->repository->deleteStep($packageId, $stepId);
     }
 
     /**
@@ -830,6 +896,16 @@ final class PackageService
 
         $plugin = Plugin::get_instance();
         $batchProcessor = $plugin->BatchProcessor();
+
+        // File-ready guard: a streaming step cannot start while its file is still being
+        // read. A step without file_state (every shipped step) is never refused.
+        $block = $batchProcessor->fileBlockForSession($sessionId, (string) ($step['step_type'] ?? ''));
+        if ($block === BatchProcessor::FILE_NOT_READY) {
+            return $this->error('package_step_file_not_ready', __('The file of this step is still being read. Wait until it is ready, then run the step.', 'wicket-wp-importer'), 409);
+        }
+        if ($block === BatchProcessor::FILE_STATE_UNREADABLE) {
+            return $this->error('package_step_file_state_unreadable', __('The state of this step\'s file could not be read. Try again.', 'wicket-wp-importer'), 409);
+        }
 
         // Single-chain guard: never schedule a second chain while one is
         // queued or a worker holds claimed rows.
