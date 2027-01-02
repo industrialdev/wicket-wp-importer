@@ -113,4 +113,5 @@ add_action('wicket_import_expire_stale_sessions', [WicketImporter\WicketImporter
 // `wp wicket-import migrate` runs the database migration on purpose and reports the result.
 if (defined('WP_CLI') && WP_CLI) {
     WP_CLI::add_command('wicket-import migrate', WicketImporter\CLI\MigrateCommand::class);
+    WP_CLI::add_command('wicket-import package', WicketImporter\CLI\PackageCommand::class);
 }

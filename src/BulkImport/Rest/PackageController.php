@@ -132,6 +132,14 @@ final class PackageController
             'permission_callback' => $permission,
         ]);
 
+        foreach (['halt' => 'handleHalt', 'resume' => 'handleResume', 'move-origin' => 'handleMoveOrigin'] as $path => $callback) {
+            register_rest_route($namespace, $packageBase . '/' . $path, [
+                'methods'             => 'POST',
+                'callback'            => [$this, $callback],
+                'permission_callback' => $permission,
+            ]);
+        }
+
         register_rest_route($namespace, $packageBase . '/advance', [
             'methods'             => 'POST',
             'callback'            => [$this, 'handleAdvance'],
@@ -406,6 +414,38 @@ final class PackageController
         }
 
         return new WP_REST_Response($result, 200);
+    }
+
+    /**
+     * POST /import/package/{id}/halt: stop the package at the next chunk boundary.
+     */
+    public function handleHalt(WP_REST_Request $request)
+    {
+        return $this->respond($this->service->halt((string) $request['package_id']));
+    }
+
+    /**
+     * POST /import/package/{id}/resume: clear the halt and advance.
+     */
+    public function handleResume(WP_REST_Request $request)
+    {
+        return $this->respond($this->service->resume((string) $request['package_id']));
+    }
+
+    /**
+     * POST /import/package/{id}/move-origin: accept this site as the package's new home.
+     */
+    public function handleMoveOrigin(WP_REST_Request $request)
+    {
+        return $this->respond($this->service->moveOrigin((string) $request['package_id']));
+    }
+
+    /**
+     * @param array<string,mixed>|WP_Error $result
+     */
+    private function respond(array|WP_Error $result)
+    {
+        return is_wp_error($result) ? $result : new WP_REST_Response($result, 200);
     }
 
     /**

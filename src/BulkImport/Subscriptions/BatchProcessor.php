@@ -8,6 +8,7 @@ use WicketImporter\BulkImport\Database\ImportStagingTable;
 use WicketImporter\BulkImport\FlowRegistry;
 use WicketImporter\BulkImport\Flows;
 use WicketImporter\BulkImport\Package\PackageLock;
+use WicketImporter\BulkImport\Package\PackageRepository;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\CsvStorage;
 use WicketImporter\Support\Json;
@@ -43,6 +44,9 @@ use WP_Error;
  */
 final class BatchProcessor
 {
+    /** The package that owns the chunk in progress, or '' when none does. */
+    private string $chunkPackageId = '';
+
     /**
      * @var non-empty-string
      */
@@ -911,6 +915,7 @@ final class BatchProcessor
      */
     public function processChunk(string $batchId, string $sessionId, int $attempt = 1): void
     {
+        $this->chunkPackageId = '';
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
         // Read BEFORE claiming so a failed read cannot strand claimed rows, and
@@ -960,6 +965,17 @@ final class BatchProcessor
         // package marker (cheque, member, a direct upload) never reads the lock.
         $options = $this->batchOptions($batch === [] ? null : $batch);
         $packageId = (string) ($options['package_id'] ?? '');
+        $this->chunkPackageId = $packageId;
+
+        // A halted package stops here: no claim, no next chunk. Resume starts the chain again.
+        if ($packageId !== '' && (new PackageRepository())->isHalted($packageId)) {
+            $this->logger?->info('Package is halted; ending the chain without claiming rows.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'package_id' => $packageId,
+            ]);
+
+            return;
+        }
+
         if ($packageId !== '' && !PackageLock::touch($packageId)) {
             $this->logger?->warning('Another package holds the lock; ending the chain without claiming rows.', [
                 'batch_id' => $batchId, 'session_id' => $sessionId, 'package_id' => $packageId,
@@ -1332,6 +1348,11 @@ final class BatchProcessor
     private function scheduleNextChunk(string $batchId, string $sessionId, int $nextAttempt, int $delaySeconds = 0): void
     {
         if (!function_exists('as_schedule_single_action')) {
+            return;
+        }
+
+        // A chunk that was running when the package was halted schedules no next chunk.
+        if ($this->chunkPackageId !== '' && (new PackageRepository())->isHalted($this->chunkPackageId)) {
             return;
         }
 

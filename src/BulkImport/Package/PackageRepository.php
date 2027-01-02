@@ -151,6 +151,10 @@ final class PackageRepository
             $data['metadata'] = $fields['metadata'] === null ? null : wp_json_encode($fields['metadata']);
             $formats[] = '%s';
         }
+        if (array_key_exists('origin', $fields)) {
+            $data['origin'] = wp_json_encode($fields['origin']);
+            $formats[] = '%s';
+        }
         if (array_key_exists('auto_advance', $fields)) {
             $data['auto_advance'] = $fields['auto_advance'] ? 1 : 0;
             $formats[] = '%d';
@@ -294,6 +298,42 @@ final class PackageRepository
         global $wpdb;
 
         $wpdb->delete($this->stepsTable, ['package_id' => $packageId, 'id' => $stepId], ['%s', '%d']);
+    }
+
+    /**
+     * True when the package's halted flag is set. One indexed read of the metadata column.
+     */
+    public function isHalted(string $packageId): bool
+    {
+        global $wpdb;
+
+        $raw = $wpdb->get_var($wpdb->prepare(
+            "SELECT metadata FROM {$this->packagesTable} WHERE package_id = %s",
+            $packageId
+        ));
+        $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+
+        return is_array($decoded) && !empty($decoded['halted']);
+    }
+
+    /**
+     * Set or clear the halted flag. Read-modify-write on the metadata JSON, so the wizard's own
+     * keys stay.
+     */
+    public function setHalted(string $packageId, bool $halted): void
+    {
+        $package = $this->getPackage($packageId);
+        if ($package === null) {
+            return;
+        }
+
+        $metadata = is_array($package['metadata'] ?? null) ? $package['metadata'] : [];
+        if ($halted) {
+            $metadata['halted'] = true;
+        } else {
+            unset($metadata['halted']);
+        }
+        $this->updatePackage($packageId, ['metadata' => $metadata === [] ? null : $metadata]);
     }
 
     /**

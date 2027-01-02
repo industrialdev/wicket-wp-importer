@@ -321,6 +321,15 @@ final class PackageService
                 return $this->error('package_metadata_invalid', __('metadata must be an object.', 'wicket-wp-importer'), 400);
             }
             $update['metadata'] = $fields['metadata'];
+            // The wizard replaces its own keys. The halted flag belongs to Halt and Resume.
+            unset($update['metadata']['halted']);
+            $current = $this->repository->getPackage($packageId);
+            if (!empty($current['metadata']['halted'])) {
+                $update['metadata']['halted'] = true;
+            }
+            if ($update['metadata'] === []) {
+                $update['metadata'] = null;
+            }
         }
         if (array_key_exists('auto_advance', $fields)) {
             $update['auto_advance'] = (bool) $fields['auto_advance'];
@@ -444,6 +453,10 @@ final class PackageService
         if ($originBlock !== null) {
             return $originBlock;
         }
+        $haltBlock = $this->haltBlock($package);
+        if ($haltBlock !== null) {
+            return $haltBlock;
+        }
 
         $steps = $this->syncSteps($packageId);
         $step = $this->findStep($steps, $stepId);
@@ -507,6 +520,10 @@ final class PackageService
         $originBlock = $this->originBlock($package);
         if ($originBlock !== null) {
             return $originBlock;
+        }
+        $haltBlock = $this->haltBlock($package);
+        if ($haltBlock !== null) {
+            return $haltBlock;
         }
 
         $steps = $this->syncSteps($packageId);
@@ -606,6 +623,10 @@ final class PackageService
         $originBlock = $this->originBlock($package);
         if ($originBlock !== null) {
             return $originBlock;
+        }
+        $haltBlock = $this->haltBlock($package);
+        if ($haltBlock !== null) {
+            return $haltBlock;
         }
 
         $steps = $this->syncSteps($packageId);
@@ -892,6 +913,13 @@ final class PackageService
             return;
         }
 
+        // A halted package runs no chain, so it holds no lock.
+        if (!empty($package['metadata']['halted'])) {
+            PackageLock::release($packageId);
+
+            return;
+        }
+
         $steps = $this->syncSteps($packageId);
         foreach ($steps as $step) {
             if ($step['status'] === 'running' && Flows::isPackageImportFlow($step['step_type'])) {
@@ -930,6 +958,122 @@ final class PackageService
         }
 
         return null;
+    }
+
+    /**
+     * Halt a package: stop it at the next chunk boundary.
+     *
+     * The flag goes first, so a chunk that starts from now on stops at once. Then the queued
+     * chunk actions of the package's steps and its queued tick are cancelled one by one, each
+     * with its exact arguments (never a cancel-all with empty arguments, which would cancel the
+     * chunks of other flows). A chunk that runs now finishes its rows. Halt works on a package of
+     * another site and while another package holds the lock: it writes only the flag and removes
+     * queued actions of this package.
+     *
+     * @return array<string,mixed>|WP_Error
+     */
+    public function halt(string $packageId): array|WP_Error
+    {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $this->repository->setHalted($packageId, true);
+
+        if (function_exists('as_get_scheduled_actions') && function_exists('as_unschedule_action')) {
+            $sessions = [];
+            foreach ($this->repository->getSteps($packageId) as $step) {
+                if (!empty($step['session_id'])) {
+                    $sessions[(string) $step['session_id']] = true;
+                }
+            }
+            $queued = \as_get_scheduled_actions([
+                'hook'     => 'wicket_import_process_chunk',
+                'status'   => \ActionScheduler_Store::STATUS_PENDING,
+                'per_page' => -1,
+            ]);
+            foreach ($queued as $action) {
+                $args = (array) $action->get_args();
+                if (isset($args[1], $sessions[(string) $args[1]])) {
+                    \as_unschedule_action('wicket_import_process_chunk', $args);
+                }
+            }
+            \as_unschedule_action(PackageDriver::TICK_HOOK, [$packageId]);
+        }
+
+        PackageLock::release($packageId);
+
+        return $this->getPackage($packageId) ?? $package;
+    }
+
+    /**
+     * Resume a halted package: clear the flag, then advance. A step that stalled under the halt
+     * restarts through the same stalled-step rule as advance(). A driven package gets a tick.
+     *
+     * @return array<string,mixed>|WP_Error
+     */
+    public function resume(string $packageId): array|WP_Error
+    {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
+        }
+        if (empty($package['metadata']['halted'])) {
+            return $this->error('package_not_halted', __('This package is not halted.', 'wicket-wp-importer'), 409);
+        }
+
+        $this->repository->setHalted($packageId, false);
+        $result = $this->advance($packageId);
+        if (is_wp_error($result)) {
+            // The package stays resumed but did not start: put the flag back so the state is clear.
+            $this->repository->setHalted($packageId, true);
+
+            return $result;
+        }
+        if (!empty($package['auto_advance'])) {
+            PackageDriver::scheduleTick($packageId);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Accept that this site is the new home of a package created on another site (a moved or
+     * cloned site). Stamps the package with this site's origin and clears only this package's own
+     * lock. Another package's lock stays.
+     *
+     * @return array<string,mixed>|WP_Error
+     */
+    public function moveOrigin(string $packageId): array|WP_Error
+    {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $this->repository->updatePackage($packageId, ['origin' => OriginStamp::current()]);
+        PackageLock::release($packageId);
+
+        return $this->getPackage($packageId) ?? $package;
+    }
+
+    /**
+     * Refuse a run, advance or retry on a halted package. Resume is the way back.
+     *
+     * @param array<string,mixed> $package A shaped package.
+     */
+    private function haltBlock(array $package): ?WP_Error
+    {
+        if (empty($package['metadata']['halted'])) {
+            return null;
+        }
+
+        return $this->error('package_halted', __('This package is halted. Resume it first.', 'wicket-wp-importer'), 409);
     }
 
     /**
