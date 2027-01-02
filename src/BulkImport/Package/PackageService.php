@@ -742,6 +742,13 @@ final class PackageService
         $batch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
         $summary = $plugin->StagingTable()->getImportSummary($sessionId);
         $invalid = (int) ($plugin->StagingTable()->getValidationSummary($sessionId)['invalid'] ?? 0);
+        // A streaming session (file_state set) also reports the rows that validation
+        // skipped, so the step status can count them as unsuccessful. Every other
+        // session passes null and keeps the rule of release 1.0.76.
+        $streaming = ($batch['file_state'] ?? null) !== null && ($batch['file_state'] ?? '') !== '';
+        $validationSkipped = static fn (): ?int => $streaming
+            ? array_sum($plugin->StagingTable()->countValidationSkips($sessionId))
+            : null;
 
         // Only valid/warning rows are claimable; invalid rows stay 'pending'
         // forever and must not hold the step in a running state.
@@ -758,10 +765,10 @@ final class PackageService
         } elseif (in_array($batchStatus, ['failed', 'abandoned', 'cleared'], true)) {
             // Engine abort / cleared session: the step failed even if rows are
             // still pending (a package retry can re-open the batch).
-            $summaryOut = $this->importResultSummary($summary, $invalid);
+            $summaryOut = $this->importResultSummary($summary, $invalid, $validationSkipped());
             $newStatus = 'failed';
         } elseif (in_array($batchStatus, ['completed', 'pending_review'], true)) {
-            $summaryOut = $this->importResultSummary($summary, $invalid);
+            $summaryOut = $this->importResultSummary($summary, $invalid, $validationSkipped());
             $newStatus = $this->statusForFinishedRun($summaryOut);
         } elseif ($importablePending > 0) {
             // Importable rows still pending: uploaded but not started, or the
@@ -776,7 +783,7 @@ final class PackageService
             if (!$plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
                 $plugin->BatchProcessor()->finishRunBySession($sessionId, 'completed');
                 $summary = $plugin->StagingTable()->getImportSummary($sessionId);
-                $summaryOut = $this->importResultSummary($summary, $invalid);
+                $summaryOut = $this->importResultSummary($summary, $invalid, $validationSkipped());
                 $newStatus = $this->statusForFinishedRun($summaryOut);
             } else {
                 $newStatus = 'running';
@@ -1119,8 +1126,12 @@ final class PackageService
      */
     private function statusForFinishedRun(array $summary): string
     {
-        $succeeded = $summary['imported'] + $summary['updated'] + $summary['skipped'];
-        $unsuccessful = $summary['failed'] + $summary['needs_review'] + $summary['email_conflict'];
+        // A streaming session reports the rows that validation skipped. They are
+        // 'skipped' rows, but the import never ran for them, so they are unsuccessful.
+        // A session without the key (every legacy session) keeps the 1.0.76 rule.
+        $validationSkipped = (int) ($summary['validation_skipped'] ?? 0);
+        $succeeded = $summary['imported'] + $summary['updated'] + $summary['skipped'] - $validationSkipped;
+        $unsuccessful = $summary['failed'] + $summary['needs_review'] + $summary['email_conflict'] + $validationSkipped;
 
         if ($succeeded === 0) {
             return 'failed';
@@ -1137,9 +1148,9 @@ final class PackageService
      *
      * @return array<string,int>
      */
-    private function importResultSummary(array $summary, int $invalid = 0): array
+    private function importResultSummary(array $summary, int $invalid = 0, ?int $validationSkipped = null): array
     {
-        return [
+        $result = [
             'total'                    => array_sum($summary),
             'imported'                 => (int) ($summary['imported'] ?? 0),
             'updated'                  => (int) ($summary['updated'] ?? 0),
@@ -1151,6 +1162,13 @@ final class PackageService
             'pending'                  => (int) ($summary['pending'] ?? 0),
             'invalid'                  => $invalid,
         ];
+
+        // Only a streaming session adds the key, so a legacy step keeps its stored shape.
+        if ($validationSkipped !== null) {
+            $result['validation_skipped'] = $validationSkipped;
+        }
+
+        return $result;
     }
 
     private function log(string $message, array $context = []): void

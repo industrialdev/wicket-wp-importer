@@ -946,6 +946,72 @@ class ImportStagingTable
     }
 
     /**
+     * Give every row that validation rejected a final status.
+     *
+     * A streaming ingest calls this once, when it has staged the last row. Rows
+     * with validation_status 'invalid' or 'duplicate' never enter the import, so
+     * without this call they stay 'pending' forever and the totals do not add up
+     * to the file. Each row ends 'skipped', and its message is the validation
+     * message. Rows that already have a result, and rows that passed validation,
+     * are left alone, so a repeat call changes nothing.
+     *
+     * @return int The number of rows that became 'skipped'.
+     */
+    public function markValidationSkips(string $session_id): int
+    {
+        global $wpdb;
+
+        $updated = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->table_name}
+                 SET import_status = 'skipped',
+                     import_message = COALESCE(NULLIF(validation_message, ''), %s),
+                     processed_at = %s
+                 WHERE session_id = %s
+                   AND import_status = 'pending'
+                   AND validation_status IN ('invalid', 'duplicate')",
+                'Skipped: the row did not pass validation.',
+                $this->utcNowMysql(),
+                $session_id
+            )
+        );
+
+        return is_int($updated) ? $updated : 0;
+    }
+
+    /**
+     * Count the rows that validation rejected and that ended 'skipped'.
+     *
+     * A 'skipped' row whose validation_status is 'invalid' or 'duplicate' was skipped
+     * by validation, not by the import. The package step status counts those rows as
+     * unsuccessful. A 'skipped' row that passed validation is an import skip (for
+     * example "Already exists") and still counts as a success.
+     *
+     * @return array{invalid: int, duplicate: int}
+     */
+    public function countValidationSkips(string $session_id): array
+    {
+        global $wpdb;
+
+        $results = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT validation_status, COUNT(*) AS count FROM {$this->table_name}
+                 WHERE session_id = %s AND import_status = 'skipped' AND validation_status IN ('invalid', 'duplicate')
+                 GROUP BY validation_status",
+                $session_id
+            ),
+            ARRAY_A
+        );
+
+        $counts = ['invalid' => 0, 'duplicate' => 0];
+        foreach ((array) $results as $row) {
+            $counts[(string) $row['validation_status']] = (int) $row['count'];
+        }
+
+        return $counts;
+    }
+
+    /**
      * Get import summary counts for a session.
      */
     public function getImportSummary(string $session_id): array
