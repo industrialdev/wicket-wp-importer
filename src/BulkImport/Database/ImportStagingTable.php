@@ -946,6 +946,39 @@ class ImportStagingTable
     }
 
     /**
+     * Put claimed rows back to 'pending' so a later chunk claims them again.
+     *
+     * A chunk that runs out of time calls this for the rows it claimed and did not
+     * reach. Only rows still 'processing' change, so a row that already has a result
+     * is never reopened.
+     *
+     * @param list<int> $ids Staged row IDs.
+     *
+     * @return int The number of rows put back.
+     */
+    public function releaseProcessingRows(array $ids): int
+    {
+        global $wpdb;
+
+        $ids = array_values(array_filter(array_map('intval', $ids), static fn (int $id): bool => $id > 0));
+        if ($ids === []) {
+            return 0;
+        }
+
+        $placeholders = implode(', ', array_fill(0, count($ids), '%d'));
+        $released = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->table_name}
+                 SET import_status = 'pending', processing_claimed_at = NULL
+                 WHERE import_status = 'processing' AND id IN ({$placeholders})",
+                ...$ids
+            )
+        );
+
+        return is_int($released) ? $released : 0;
+    }
+
+    /**
      * Give every row that validation rejected a final status.
      *
      * A streaming ingest calls this once, when it has staged the last row. Rows

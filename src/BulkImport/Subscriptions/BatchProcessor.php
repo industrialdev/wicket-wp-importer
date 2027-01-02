@@ -490,7 +490,8 @@ final class BatchProcessor
             return null;
         }
 
-        $this->scheduleNextChunk($batchId, $sessionId, 1);
+        // The first chunk of a chain is attempt 2, as before.
+        $this->scheduleNextChunk($batchId, $sessionId, 2);
 
         return $batchId;
     }
@@ -861,21 +862,6 @@ final class BatchProcessor
      */
     public function processChunk(string $batchId, string $sessionId, int $attempt = 1): void
     {
-        // Reschedule cap (22.3): the chain must terminate within the expected
-        // chunk count plus a small headroom. Past it, rows are not reaching a
-        // terminal status; abort instead of looping forever.
-        if ($attempt > $this->maxChunks($sessionId)) {
-            $this->logger?->error('Reschedule cap exceeded; aborting the batch.', [
-                'batch_id' => $batchId, 'session_id' => $sessionId, 'attempt' => $attempt,
-            ]);
-            $this->finishRun($batchId, 'failed', []);
-
-            return;
-        }
-
-        $staging = new ImportStagingTable();
-        $chunkSize = (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
-
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
         // Read BEFORE claiming so a failed read cannot strand claimed rows, and
@@ -887,6 +873,34 @@ final class BatchProcessor
         $flow = isset($batch['import_flow']) && $batch['import_flow'] !== ''
             ? (string) $batch['import_flow']
             : Flows::CHEQUE;
+
+        // A flow whose processor implements ChunkProfile sets its own chunk size,
+        // time budget and pause. Every other flow keeps the defaults below.
+        $profile = $this->profileFor($flow);
+
+        // Reschedule cap (22.3): the chain must terminate within the expected
+        // chunk count plus a small headroom. Past it, rows are not reaching a
+        // terminal status; abort instead of looping forever. A flow with a
+        // profile counts chunks that made no progress instead: a time budget
+        // makes a chunk finish fewer rows, so the row-count formula would abort a
+        // healthy slow run. Its attempt number resets after a chunk that finished
+        // a row (see the end of this method).
+        $capExceeded = $profile !== null
+            ? $attempt > self::RESCHEDULE_HEADROOM
+            : $attempt > $this->maxChunks($batch);
+        if ($capExceeded) {
+            $this->logger?->error('Reschedule cap exceeded; aborting the batch.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'attempt' => $attempt,
+            ]);
+            $this->finishRun($batchId, 'failed', []);
+
+            return;
+        }
+
+        $staging = new ImportStagingTable();
+        $chunkSize = $profile !== null
+            ? max(1, $profile->chunkSize())
+            : (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
 
         $claimed = $staging->claimChunk($sessionId, $chunkSize);
 
@@ -937,7 +951,13 @@ final class BatchProcessor
             return;
         }
 
-        foreach ($staging->getProcessingBySession($sessionId) as $row) {
+        // Time budget (flows with a profile only): checked after each row, so a chunk
+        // always finishes at least one row and a slow flow always makes progress.
+        $deadline = $profile !== null ? microtime(true) + max(0, $profile->timeBudgetSeconds()) : null;
+        $finished = 0;
+
+        $processing = $staging->getProcessingBySession($sessionId);
+        foreach ($processing as $position => $row) {
             $stagingId = (int) ($row['id'] ?? 0);
             try {
                 // Story 12: the run's human-readable label rides on the row so
@@ -961,9 +981,44 @@ final class BatchProcessor
                 ]);
                 $staging->updateImportResult($stagingId, 'failed', 'Chunk processing exception: ' . $e->getMessage());
             }
+            ++$finished;
+
+            if ($deadline !== null && microtime(true) >= $deadline) {
+                // Out of time: the rows that were claimed and not reached go back to
+                // 'pending' for the next chunk.
+                $unreached = array_map(
+                    static fn (array $unreachedRow): int => (int) ($unreachedRow['id'] ?? 0),
+                    array_slice($processing, $position + 1)
+                );
+                $staging->releaseProcessingRows($unreached);
+                break;
+            }
         }
 
-        $this->scheduleNextChunk($batchId, $sessionId, $attempt);
+        if ($profile === null) {
+            $this->scheduleNextChunk($batchId, $sessionId, $attempt + 1);
+
+            return;
+        }
+
+        // A chunk that finished a row made progress: its successor starts the no-progress
+        // count again at 1. A chunk that finished none counts against the cap.
+        $this->scheduleNextChunk(
+            $batchId,
+            $sessionId,
+            $finished > 0 ? 1 : $attempt + 1,
+            max(0, $profile->pauseSeconds())
+        );
+    }
+
+    /**
+     * The ChunkProfile of a flow's row processor, or null when the flow has none.
+     */
+    private function profileFor(string $flow): ?ChunkProfile
+    {
+        $processor = $this->flowProcessors[$flow] ?? $this->rowProcessor;
+
+        return $processor instanceof ChunkProfile ? $processor : null;
     }
 
     /**
@@ -991,22 +1046,21 @@ final class BatchProcessor
      * the engine is callable without a live scheduler; tests drive the chain
      * synchronously by calling processChunk directly.
      */
-    private function scheduleNextChunk(string $batchId, string $sessionId, int $attempt): void
+    private function scheduleNextChunk(string $batchId, string $sessionId, int $nextAttempt, int $delaySeconds = 0): void
     {
         if (!function_exists('as_schedule_single_action')) {
             return;
         }
 
-        \as_schedule_single_action(time(), self::CHUNK_HOOK, [$batchId, $sessionId, $attempt + 1]);
+        \as_schedule_single_action(time() + $delaySeconds, self::CHUNK_HOOK, [$batchId, $sessionId, $nextAttempt]);
     }
 
     /**
      * The maximum chunk actions a run may consume (22.3):
      * ceil(phase1_total / chunk size) + headroom.
      */
-    private function maxChunks(string $sessionId): int
+    private function maxChunks(array $batch): int
     {
-        $batch = $this->getBatchBySession($sessionId);
         $total = (int) ($batch['phase1_total'] ?? 0);
         $chunkSize = (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
 
