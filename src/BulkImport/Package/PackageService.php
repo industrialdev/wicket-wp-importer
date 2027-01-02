@@ -104,6 +104,13 @@ final class PackageService
             );
         }
 
+        // A flow that cannot run on this site is not staged. The shipped flows implement no
+        // availability check, so this never refuses them.
+        $unavailable = Flows::isPackageImportFlow($type) ? Plugin::get_instance()->BatchProcessor()->availabilityBlock($type) : null;
+        if ($unavailable !== null) {
+            return $this->error('package_step_flow_unavailable', $unavailable, 409);
+        }
+
         $label = trim((string) ($params['label'] ?? ''));
         if ($label === '') {
             $label = $type;
@@ -896,6 +903,13 @@ final class PackageService
 
         $plugin = Plugin::get_instance();
         $batchProcessor = $plugin->BatchProcessor();
+
+        // A flow that cannot run on this site does not start. The shipped flows implement no
+        // availability check, so this never refuses them.
+        $unavailable = $batchProcessor->availabilityBlock((string) ($step['step_type'] ?? ''));
+        if ($unavailable !== null) {
+            return $this->error('package_step_flow_unavailable', $unavailable, 409);
+        }
 
         // File-ready guard: a streaming step cannot start while its file is still being
         // read. A step without file_state (every shipped step) is never refused.

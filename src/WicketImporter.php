@@ -122,6 +122,9 @@ final class WicketImporter
         $batchProcessor->registerRowProcessor(BulkImport\Flows::ORG, new BulkImport\Flows\OrgRowProcessor($logger));
         $batchProcessor->registerRowProcessor(BulkImport\Flows::BUNDLE, new BulkImport\Flows\BundleRowProcessor($logger));
 
+        // A new flow registers itself here. See BulkImport\FlowRegistry.
+        do_action('wicket_import_register_flows');
+
         $this->instances = [
             'Logger'         => $logger,
             'Mappings'       => new Mapping\MappingRepository(),

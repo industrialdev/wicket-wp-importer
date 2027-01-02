@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace WicketImporter\Support;
 
+use WicketImporter\BulkImport\FlowRegistry;
 use WicketImporter\BulkImport\Flows;
 use WicketImporter\ValueObjects\ColumnDefinition;
 
@@ -229,6 +230,12 @@ final class ColumnOrder
                 $columns = apply_filters('wicket_import_bundle_columns', DefaultColumns::bundle(), ['context' => 'bundle']);
                 break;
             default:
+                // A flow that was registered with FlowRegistry brings its own columns.
+                $registered = FlowRegistry::find($flow);
+                if ($registered !== null) {
+                    return $registered->columns();
+                }
+
                 return self::resolvedColumns('bulk');
         }
 

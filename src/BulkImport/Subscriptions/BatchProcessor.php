@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WicketImporter\BulkImport\Subscriptions;
 
 use WicketImporter\BulkImport\Database\ImportStagingTable;
+use WicketImporter\BulkImport\FlowRegistry;
 use WicketImporter\BulkImport\Flows;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\CsvStorage;
@@ -487,8 +488,12 @@ final class BatchProcessor
             return null;
         }
 
-        // A streaming session whose file is still being read must not start a chain.
+        // A streaming session whose file is still being read must not start a chain, and
+        // neither must a flow that cannot run on this site.
         if ($this->fileStateBlock($batch) !== null) {
+            return null;
+        }
+        if ($this->availabilityBlock((string) ($batch['import_flow'] ?? '')) !== null) {
             return null;
         }
 
@@ -904,6 +909,18 @@ final class BatchProcessor
             return;
         }
 
+        // Availability: a flow that cannot run on this site ends the batch as failed and
+        // leaves its rows pending. The run can start again once the plugin is fixed.
+        $unavailable = $this->availabilityBlock($flow);
+        if ($unavailable !== null) {
+            $this->logger?->error('The flow is not available; ending the batch as failed.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'flow' => $flow, 'reason' => $unavailable,
+            ]);
+            $this->finishRun($batchId, 'failed', []);
+
+            return;
+        }
+
         // Reschedule cap (22.3): the chain must terminate within the expected
         // chunk count plus a small headroom. Past it, rows are not reaching a
         // terminal status; abort instead of looping forever. A flow with a
@@ -1001,6 +1018,22 @@ final class BatchProcessor
                     $staging->updateSubscriptionIds($stagingId, $result->subscriptionIds);
                 }
             } catch (\Throwable $e) {
+                // A processor that checks its availability also stops the batch on a PHP
+                // \Error (a missing method or class): every later row would fail the same
+                // way. The current row and the claimed rows not reached go back to pending.
+                if ($e instanceof \Error && $this->processorFor($flow) instanceof ChecksAvailability) {
+                    $this->logger?->error('A row processor threw an Error; stopping the batch.', [
+                        'batch_id' => $batchId, 'row_id' => $stagingId, 'error' => $e->getMessage(),
+                    ]);
+                    $staging->releaseProcessingRows(array_map(
+                        static fn (array $remaining): int => (int) ($remaining['id'] ?? 0),
+                        array_slice($processing, $position)
+                    ));
+                    $this->finishRun($batchId, 'failed', []);
+
+                    return;
+                }
+
                 // Per-row isolation: a throw marks the row failed and the chunk continues.
                 $this->logger?->error('processRow threw; marking the row failed and continuing.', [
                     'batch_id' => $batchId, 'row_id' => $stagingId, 'error' => $e->getMessage(),
@@ -1098,9 +1131,42 @@ final class BatchProcessor
      */
     private function profileFor(string $flow): ?ChunkProfile
     {
-        $processor = $this->flowProcessors[$flow] ?? $this->rowProcessor;
+        $processor = $this->processorFor($flow);
 
         return $processor instanceof ChunkProfile ? $processor : null;
+    }
+
+    /**
+     * The row processor of a flow: the one registered on this engine, then the one of a
+     * flow registered with FlowRegistry, then the constructor default (the cheque flow).
+     */
+    private function processorFor(string $flow): ?RowProcessor
+    {
+        return $this->flowProcessors[$flow]
+            ?? FlowRegistry::find($flow)?->processor()
+            ?? $this->rowProcessor;
+    }
+
+    /**
+     * Why a flow cannot run on this site, or null when it can.
+     *
+     * A flow is unavailable when its processor or its registered Flow implements
+     * ChecksAvailability and says so. The shipped flows implement nothing, so this is
+     * null for cheque and member. The message names the missing part.
+     */
+    public function availabilityBlock(string $flow): ?string
+    {
+        $processor = $this->processorFor($flow);
+        if ($processor instanceof ChecksAvailability && !$processor->isAvailable()) {
+            return $processor->unavailableMessage();
+        }
+
+        $registered = FlowRegistry::find($flow);
+        if ($registered !== null && !$registered->isAvailable()) {
+            return $registered->unavailableMessage();
+        }
+
+        return null;
     }
 
     /**
@@ -1114,7 +1180,7 @@ final class BatchProcessor
      */
     private function processRow(array $row, string $flow = Flows::MEMBER): RowResult
     {
-        $processor = $this->flowProcessors[$flow] ?? $this->rowProcessor;
+        $processor = $this->processorFor($flow);
         if ($processor === null) {
             return RowResult::failed('No row processor configured for this batch.');
         }
