@@ -174,6 +174,11 @@ final class PackageService
             return $this->error('package_step_create_failed', __('The step could not be stored.', 'wicket-wp-importer'), 500);
         }
 
+        // Tell the engine which package owns the batch, and give it the step options.
+        if ($batchId !== null) {
+            Plugin::get_instance()->BatchProcessor()->setBatchOptions($batchId, ['package_id' => $packageId, 'defaults' => $config]);
+        }
+
         $this->log('Import package step added.', [
             'package_id' => $packageId,
             'step_id'    => $step['id'] ?? 0,
@@ -421,6 +426,10 @@ final class PackageService
         if ($package === null) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
         }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
+        }
 
         $steps = $this->syncSteps($packageId);
         $step = $this->findStep($steps, $stepId);
@@ -480,6 +489,10 @@ final class PackageService
         $package = $this->repository->getPackage($packageId);
         if ($package === null) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
         }
 
         $steps = $this->syncSteps($packageId);
@@ -572,8 +585,13 @@ final class PackageService
      */
     public function retryStep(string $packageId, int $stepId): array|WP_Error
     {
-        if ($this->repository->getPackage($packageId) === null) {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
         }
 
         $steps = $this->syncSteps($packageId);
@@ -773,6 +791,39 @@ final class PackageService
     }
 
     /**
+     * Refuse an action on a package that was created on another site.
+     *
+     * A database copied from production to staging carries its packages. Resuming one there
+     * could write to the live MDP, which cannot be undone, so the action ends before any
+     * write. Returns null when the package belongs to this site, when the check is off
+     * (constant WICKET_IMPORT_ORIGIN_CHECK set to false) or when the package has no stamp.
+     *
+     * @param array<string,mixed> $package A shaped package.
+     */
+    private function originBlock(array $package): ?WP_Error
+    {
+        if (!OriginStamp::enabled()) {
+            return null;
+        }
+
+        $stored = is_array($package['origin'] ?? null) ? $package['origin'] : null;
+        $different = OriginStamp::differences($stored);
+        if ($different === []) {
+            return null;
+        }
+
+        return $this->error(
+            'package_origin_mismatch',
+            sprintf(
+                /* translators: %s: comma-separated list of what differs, for example "site_url, db_hash". */
+                __('This package was created on another site (%s differs). It does not run here. Use "Move to this site" only if you moved this site on purpose.', 'wicket-wp-importer'),
+                implode(', ', $different)
+            ),
+            409
+        );
+    }
+
+    /**
      * Sync every step of a package with the engine and return the fresh list.
      *
      * @return list<array<string,mixed>>
@@ -947,6 +998,10 @@ final class PackageService
                 409
             );
         }
+
+        // A step added before the options existed, or reserved for a streaming ingest, gets its
+        // package marker when it starts. The step options stay as they are.
+        $batchProcessor->setBatchOptions($batchId, ['package_id' => (string) ($step['package_id'] ?? '')]);
 
         $this->repository->updateStep((int) $step['id'], [
             'status'      => 'running',

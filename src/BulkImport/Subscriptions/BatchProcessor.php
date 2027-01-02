@@ -999,6 +999,11 @@ final class BatchProcessor
         $deadline = $profile !== null ? microtime(true) + max(0, $profile->timeBudgetSeconds()) : null;
         $finished = 0;
 
+        // Step options: a package step can set a default for a row column that the row
+        // leaves empty. A batch without options (every legacy session) passes rows as they are.
+        $defaults = $this->batchOptions($batch === [] ? null : $batch)['defaults'] ?? [];
+        $defaults = is_array($defaults) ? $defaults : [];
+
         $processing = $staging->getProcessingBySession($sessionId);
         foreach ($processing as $position => $row) {
             $stagingId = (int) ($row['id'] ?? 0);
@@ -1007,6 +1012,9 @@ final class BatchProcessor
                 // adapters can stamp _batch_id on orders/subscriptions without
                 // widening the generic RowProcessor interface.
                 $row['_batch_label'] = $batchLabel;
+                if ($defaults !== []) {
+                    $row = $this->withDefaults($row, $defaults);
+                }
                 $result = $this->processRow($row, $flow);
                 $staging->updateImportResult($stagingId, $result->status, $result->message);
                 if ($result->orderId !== null) {
@@ -1068,6 +1076,86 @@ final class BatchProcessor
             $finished > 0 ? 1 : $attempt + 1,
             max(0, $profile->pauseSeconds())
         );
+    }
+
+    /**
+     * Merge values into a batch's options (the batches.options JSON column).
+     *
+     * The options hold what the engine needs to know about one run: the package that owns
+     * it ('package_id') and the step options that set a default for an empty row column
+     * ('defaults'). A batch without options (every legacy session) is never changed.
+     *
+     * @param array<string,mixed> $patch Keys to set. Other keys stay.
+     */
+    public function setBatchOptions(string $batchId, array $patch): void
+    {
+        global $wpdb;
+
+        $table = $wpdb->prefix . self::TABLE;
+        $current = $wpdb->get_var($wpdb->prepare("SELECT options FROM {$table} WHERE batch_id = %s", $batchId));
+        $options = is_string($current) && $current !== '' ? json_decode($current, true) : [];
+        $options = is_array($options) ? $options : [];
+
+        $merged = array_replace($options, $patch);
+        if ($merged === $options) {
+            return;
+        }
+
+        $wpdb->update($table, ['options' => wp_json_encode($merged)], ['batch_id' => $batchId], ['%s'], ['%s']);
+    }
+
+    /**
+     * The options of a batch row, decoded. Empty for a batch without options.
+     *
+     * @param array<string,mixed>|null $batch A batch row.
+     *
+     * @return array<string,mixed>
+     */
+    public function batchOptions(?array $batch): array
+    {
+        $raw = $batch['options'] ?? null;
+        if (!is_string($raw) || $raw === '') {
+            return [];
+        }
+
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Give a staged row the step options as defaults: a key that the row lacks, or that is
+     * empty, takes the option value. A key that the row already has stays as it is. Only
+     * scalar options apply.
+     *
+     * @param array<string,mixed> $row      A staged row.
+     * @param array<string,mixed> $defaults Step option defaults.
+     *
+     * @return array<string,mixed>
+     */
+    private function withDefaults(array $row, array $defaults): array
+    {
+        $data = $row['raw_data'] ?? null;
+        $data = is_string($data) ? json_decode($data, true) : $data;
+        $data = is_array($data) ? $data : [];
+
+        $changed = false;
+        foreach ($defaults as $key => $value) {
+            if (!is_scalar($value)) {
+                continue;
+            }
+            $have = $data[$key] ?? null;
+            if ($have === null || $have === '') {
+                $data[$key] = $value;
+                $changed = true;
+            }
+        }
+
+        if ($changed) {
+            $row['raw_data'] = wp_json_encode($data);
+        }
+
+        return $row;
     }
 
     /**

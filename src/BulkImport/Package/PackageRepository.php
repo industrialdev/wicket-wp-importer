@@ -86,8 +86,10 @@ final class PackageRepository
                 'metadata'            => $metadata === [] ? null : wp_json_encode($metadata),
                 'created_at'          => current_time('mysql', true),
                 'updated_at'          => current_time('mysql', true),
+                // Where this package was created. See OriginStamp.
+                'origin'              => wp_json_encode(OriginStamp::current()),
             ],
-            ['%s', '%s', '%s', '%d', '%s', '%s', '%s']
+            ['%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s']
         );
 
         return $this->getPackage($packageId) ?? [];
@@ -341,6 +343,10 @@ final class PackageRepository
             'status'              => (string) $row['status'],
             'created_by_user_id'  => (int) $row['created_by_user_id'],
             'metadata'            => $this->decodeJson($row['metadata'] ?? null),
+            // Where the package was created (null before the stamp existed), and whether the
+            // opt-in server-side driver advances it. Both are new keys; the others are unchanged.
+            'origin'              => $this->decodeJson($row['origin'] ?? null),
+            'auto_advance'        => (int) ($row['auto_advance'] ?? 0) === 1,
             'created_at'          => (string) $row['created_at'],
             'updated_at'          => $row['updated_at'] ?? null,
             'finished_at'         => $row['finished_at'] ?? null,
