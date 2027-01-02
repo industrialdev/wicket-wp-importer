@@ -7,6 +7,7 @@ namespace WicketImporter\BulkImport\Subscriptions;
 use WicketImporter\BulkImport\Database\ImportStagingTable;
 use WicketImporter\BulkImport\FlowRegistry;
 use WicketImporter\BulkImport\Flows;
+use WicketImporter\BulkImport\Package\PackageLock;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\CsvStorage;
 use WicketImporter\Support\Json;
@@ -178,6 +179,36 @@ final class BatchProcessor
             ['batch_id' => $batchId, 'status' => $status],
             array_intersect_key($stats, array_flip($allowed))
         ));
+
+        $this->announceFinished($batchId, null, $status);
+    }
+
+    /**
+     * Tell listeners that a batch ended, with the action wicket_import_batch_finished
+     * (batch ID, session ID, status). The package driver listens, to release the package lock
+     * and queue the next tick. A listener ignores a batch that no package step owns.
+     */
+    private function announceFinished(?string $batchId, ?string $sessionId, string $status): void
+    {
+        if (!has_action('wicket_import_batch_finished')) {
+            return;
+        }
+
+        global $wpdb;
+        if ($sessionId === null && $batchId !== null) {
+            $sessionId = (string) $wpdb->get_var($wpdb->prepare(
+                'SELECT session_id FROM ' . $wpdb->prefix . self::TABLE . ' WHERE batch_id = %s',
+                $batchId
+            ));
+        }
+        if ($batchId === null && $sessionId !== null) {
+            $batchId = (string) $wpdb->get_var($wpdb->prepare(
+                'SELECT batch_id FROM ' . $wpdb->prefix . self::TABLE . ' WHERE session_id = %s ORDER BY id DESC LIMIT 1',
+                $sessionId
+            ));
+        }
+
+        do_action('wicket_import_batch_finished', (string) $batchId, (string) $sessionId, $status);
     }
 
     /**
@@ -210,6 +241,8 @@ final class BatchProcessor
             $formats,
             ['%s']
         );
+
+        $this->announceFinished(null, $sessionId, $status);
     }
 
     /**
@@ -921,6 +954,20 @@ final class BatchProcessor
             return;
         }
 
+        // A step of a package holds the site's package lock. Every chunk refreshes it. If another
+        // package holds the lock now, this chunk stops at once and claims nothing. The step then
+        // shows as stalled, and Resume starts it again when the lock is free. A batch without a
+        // package marker (cheque, member, a direct upload) never reads the lock.
+        $options = $this->batchOptions($batch === [] ? null : $batch);
+        $packageId = (string) ($options['package_id'] ?? '');
+        if ($packageId !== '' && !PackageLock::touch($packageId)) {
+            $this->logger?->warning('Another package holds the lock; ending the chain without claiming rows.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'package_id' => $packageId,
+            ]);
+
+            return;
+        }
+
         // Reschedule cap (22.3): the chain must terminate within the expected
         // chunk count plus a small headroom. Past it, rows are not reaching a
         // terminal status; abort instead of looping forever. A flow with a
@@ -1001,7 +1048,7 @@ final class BatchProcessor
 
         // Step options: a package step can set a default for a row column that the row
         // leaves empty. A batch without options (every legacy session) passes rows as they are.
-        $defaults = $this->batchOptions($batch === [] ? null : $batch)['defaults'] ?? [];
+        $defaults = $options['defaults'] ?? [];
         $defaults = is_array($defaults) ? $defaults : [];
 
         $processing = $staging->getProcessingBySession($sessionId);

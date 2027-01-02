@@ -125,6 +125,13 @@ final class WicketImporter
         // A new flow registers itself here. See BulkImport\FlowRegistry.
         do_action('wicket_import_register_flows');
 
+        // The opt-in server-side driver: it advances a package whose auto_advance is on, and it
+        // releases the package lock when a batch ends.
+        $packageRepository = new BulkImport\Package\PackageRepository();
+        $packageDriver = new BulkImport\Package\PackageDriver(new BulkImport\Package\PackageService($packageRepository), $packageRepository);
+        add_action(BulkImport\Package\PackageDriver::TICK_HOOK, [$packageDriver, 'tick'], 10, 1);
+        add_action('wicket_import_batch_finished', [$packageDriver, 'onBatchFinished'], 10, 3);
+
         $this->instances = [
             'Logger'         => $logger,
             'Mappings'       => new Mapping\MappingRepository(),

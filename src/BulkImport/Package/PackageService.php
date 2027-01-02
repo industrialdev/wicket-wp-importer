@@ -271,6 +271,7 @@ final class PackageService
 
         $steps = $this->syncSteps($packageId);
         $package['status'] = $this->syncPackageStatus($package, $steps);
+        $package['driver'] = $this->driverState($package, $steps);
         $package['steps'] = $this->shapeStepsForOutput($steps);
 
         return $package;
@@ -321,9 +322,22 @@ final class PackageService
             }
             $update['metadata'] = $fields['metadata'];
         }
+        if (array_key_exists('auto_advance', $fields)) {
+            $update['auto_advance'] = (bool) $fields['auto_advance'];
+        }
 
         if ($update !== []) {
             $this->repository->updatePackage($packageId, $update);
+        }
+
+        // The opt-in driver: switching it on queues a tick, so an idle package starts by itself.
+        // Switching it off removes the queued tick.
+        if (array_key_exists('auto_advance', $update)) {
+            if ($update['auto_advance']) {
+                PackageDriver::scheduleTick($packageId);
+            } elseif (function_exists('as_unschedule_all_actions')) {
+                \as_unschedule_all_actions(PackageDriver::TICK_HOOK, [$packageId]);
+            }
         }
 
         return $this->getPackage($packageId) ?? [];
@@ -625,18 +639,29 @@ final class PackageService
             return $this->error('package_step_running', __('This step is already queued or running.', 'wicket-wp-importer'), 409);
         }
 
+        // One package at a time on a site.
+        $locked = $this->takeLock($packageId);
+        if ($locked !== null) {
+            return $locked;
+        }
+
         $reset = $staging->resetFailedForRetry($sessionId);
         if ($reset === 0) {
+            $this->settleLock($packageId);
+
             return $this->error('package_step_nothing_to_retry', __('This step has no failed rows to retry.', 'wicket-wp-importer'), 409);
         }
 
         if ($batchProcessor->reopenForRetry($sessionId) === null) {
+            $this->settleLock($packageId);
+
             return $this->error('package_step_retry_unavailable', __('The batch for this step could not be re-opened for a retry.', 'wicket-wp-importer'), 409);
         }
 
         $batchId = $batchProcessor->startChainOnUploadBatch($sessionId);
         if ($batchId === null) {
             $batchProcessor->rollbackReopenedBatch($sessionId);
+            $this->settleLock($packageId);
 
             return $this->error('package_step_retry_unavailable', __('The retry could not be scheduled; try again.', 'wicket-wp-importer'), 409);
         }
@@ -788,6 +813,123 @@ final class PackageService
         ]);
 
         return $this->getPackage($packageId) ?? [];
+    }
+
+    /**
+     * What the screen shows about the server-side driver: whether it is on, whether the package
+     * was halted, and the step that stops the package. advance() starts no step after a step
+     * that ended 'failed' or 'completed_with_failures', so that step is why a driven package
+     * stands still.
+     *
+     * @param array<string,mixed>       $package A shaped package.
+     * @param list<array<string,mixed>> $steps   Synced steps.
+     *
+     * @return array{mode: string, auto_advance: bool, halted: bool, stopped_by: array{step_id: int, status: string}|null}
+     */
+    private function driverState(array $package, array $steps): array
+    {
+        $stoppedBy = null;
+        foreach ($steps as $step) {
+            if (in_array($step['status'], ['failed', 'completed_with_failures'], true)) {
+                $stoppedBy = ['step_id' => (int) $step['id'], 'status' => (string) $step['status']];
+                break;
+            }
+        }
+
+        $auto = !empty($package['auto_advance']);
+
+        return [
+            'mode'         => $auto ? 'auto' : 'manual',
+            'auto_advance' => $auto,
+            'halted'       => !empty($package['metadata']['halted']),
+            'stopped_by'   => $stoppedBy,
+        ];
+    }
+
+    /**
+     * Take the site's package lock for a package, or refuse because another package holds it.
+     * Returns null when the package holds the lock now, or when the lock is off.
+     */
+    private function takeLock(string $packageId): ?WP_Error
+    {
+        if (PackageLock::acquire($packageId)) {
+            return null;
+        }
+
+        $holder = PackageLock::holder();
+        $other = $holder !== null ? $this->repository->getPackage($holder['package_id']) : null;
+
+        return $this->error(
+            'package_locked',
+            sprintf(
+                /* translators: %s: the name of the package that is running. */
+                __('Another import package ("%s") is running on this site. Wait until it finishes or halts, then try again.', 'wicket-wp-importer'),
+                (string) ($other['name'] ?? __('unknown', 'wicket-wp-importer'))
+            ),
+            409
+        );
+    }
+
+    /**
+     * Release the package lock when no chain of the package is running and nothing will start
+     * one by itself.
+     *
+     * The lock stays while an import step runs, and between steps of a driven package whose
+     * next step is ready to start. It is released when the package is idle, done, failed,
+     * halted, or waits for an operator's Accept. Another package may then start. After the
+     * Accept, the package takes the lock again when its next step starts.
+     */
+    public function settleLock(string $packageId): void
+    {
+        if (!PackageLock::enabled()) {
+            return;
+        }
+
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            PackageLock::release($packageId);
+
+            return;
+        }
+
+        $steps = $this->syncSteps($packageId);
+        foreach ($steps as $step) {
+            if ($step['status'] === 'running' && Flows::isPackageImportFlow($step['step_type'])) {
+                return;
+            }
+        }
+
+        $driven = !empty($package['auto_advance']) && empty($package['metadata']['halted']);
+        if ($driven && $this->nextRunnableImportStep($steps) !== null) {
+            return;
+        }
+
+        PackageLock::release($packageId);
+    }
+
+    /**
+     * The step that advance() would start next, when it is an import step and nothing blocks it.
+     *
+     * @param list<array<string,mixed>> $steps
+     *
+     * @return array<string,mixed>|null
+     */
+    private function nextRunnableImportStep(array $steps): ?array
+    {
+        foreach ($steps as $step) {
+            if (in_array($step['status'], ['completed', 'skipped'], true)) {
+                continue;
+            }
+
+            // The first unfinished step decides, as in advance().
+            $runnable = $step['status'] === 'pending'
+                && Flows::isPackageImportFlow($step['step_type'])
+                && $this->blockingDependencies($steps, $step) === [];
+
+            return $runnable ? $step : null;
+        }
+
+        return null;
     }
 
     /**
@@ -946,6 +1088,29 @@ final class PackageService
      * @param array<string,mixed> $step
      */
     private function startImportStep(array $step): true|WP_Error
+    {
+        // One package at a time on a site: take the lock before the step starts. If the start
+        // is refused for another reason, release it again when no chain runs.
+        $packageId = (string) ($step['package_id'] ?? '');
+        $locked = $this->takeLock($packageId);
+        if ($locked !== null) {
+            return $locked;
+        }
+
+        $result = $this->beginImportStep($step);
+        if (is_wp_error($result)) {
+            $this->settleLock($packageId);
+        }
+
+        return $result;
+    }
+
+    /**
+     * The body of startImportStep(), after the package lock is taken.
+     *
+     * @param array<string,mixed> $step
+     */
+    private function beginImportStep(array $step): true|WP_Error
     {
         $sessionId = (string) ($step['session_id'] ?? '');
         if ($sessionId === '') {

@@ -151,6 +151,10 @@ final class PackageRepository
             $data['metadata'] = $fields['metadata'] === null ? null : wp_json_encode($fields['metadata']);
             $formats[] = '%s';
         }
+        if (array_key_exists('auto_advance', $fields)) {
+            $data['auto_advance'] = $fields['auto_advance'] ? 1 : 0;
+            $formats[] = '%d';
+        }
 
         if ($data === []) {
             return;
@@ -290,6 +294,21 @@ final class PackageRepository
         global $wpdb;
 
         $wpdb->delete($this->stepsTable, ['package_id' => $packageId, 'id' => $stepId], ['%s', '%d']);
+    }
+
+    /**
+     * The package that owns a staged session through a step, or null when no package does.
+     */
+    public function getPackageIdForSession(string $sessionId): ?string
+    {
+        global $wpdb;
+
+        $packageId = $wpdb->get_var($wpdb->prepare(
+            "SELECT package_id FROM {$this->stepsTable} WHERE session_id = %s ORDER BY id DESC LIMIT 1",
+            $sessionId
+        ));
+
+        return is_string($packageId) && $packageId !== '' ? $packageId : null;
     }
 
     /**

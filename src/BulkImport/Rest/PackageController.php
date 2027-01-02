@@ -142,7 +142,7 @@ final class PackageController
     /**
      * POST /import/package — create an empty package.
      *
-     * Body (JSON): {name, metadata?}.
+     * Body (JSON): {name, metadata?, auto_advance?}.
      *
      * @return WP_REST_Response|WP_Error
      */
@@ -156,6 +156,14 @@ final class PackageController
         $metadata = is_array($params['metadata'] ?? null) ? $params['metadata'] : [];
 
         $package = $this->service->createPackage($name, $metadata);
+
+        // The opt-in server-side driver is off unless the caller asks for it.
+        if (!empty($package['package_id']) && array_key_exists('auto_advance', $params)) {
+            $updated = $this->service->updatePackage((string) $package['package_id'], [
+                'auto_advance' => filter_var($params['auto_advance'], FILTER_VALIDATE_BOOLEAN),
+            ]);
+            $package = is_array($updated) ? $updated : $package;
+        }
 
         return new WP_REST_Response($package, 201);
     }
@@ -211,7 +219,7 @@ final class PackageController
     /**
      * POST /import/package/{id} — update name and/or metadata (wizard state).
      *
-     * Body (JSON): {name?, metadata?}.
+     * Body (JSON): {name?, metadata?, auto_advance?}.
      *
      * @return WP_REST_Response|WP_Error
      */
@@ -227,6 +235,9 @@ final class PackageController
             if ($fields['metadata'] === null) {
                 return $this->error('package_metadata_invalid', __('metadata must be an object.', 'wicket-wp-importer'), 400);
             }
+        }
+        if (array_key_exists('auto_advance', $params)) {
+            $fields['auto_advance'] = filter_var($params['auto_advance'], FILTER_VALIDATE_BOOLEAN);
         }
 
         $result = $this->service->updatePackage((string) $request['package_id'], $fields);
