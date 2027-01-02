@@ -15,9 +15,11 @@ $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_staged_records")
 $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_batches");
 $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_package_steps");
 $wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_packages");
+$wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wicket_import_locks");
 
 // Remove options.
 delete_option('wicket_import_db_version');
+delete_option('wicket_import_migration_lock');
 delete_option('wicket_import_mappings');
 
 // Clear the session-expiry cron.

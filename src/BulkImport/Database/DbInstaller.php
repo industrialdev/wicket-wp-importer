@@ -10,6 +10,44 @@ class DbInstaller
     public const MAPPINGS_OPTION = 'wicket_import_mappings';
 
     /**
+     * Single-flight migration lock. One row in the options table, taken with an
+     * atomic INSERT IGNORE (works on MySQL, MariaDB and SQLite). The value is the
+     * Unix time at which the lock expires, so a crashed request cannot block the
+     * migration for longer than MIGRATION_LOCK_TTL seconds.
+     */
+    private const MIGRATION_LOCK_OPTION = 'wicket_import_migration_lock';
+    private const MIGRATION_LOCK_TTL = 600;
+
+    /**
+     * What a complete 1.8.0 schema holds. Verification reads this list, so a
+     * failed dbDelta leaves the stored version behind and the next request
+     * retries. Tables are listed without the WordPress prefix.
+     */
+    public const REQUIRED_TABLES = [
+        'wicket_import_staged_records',
+        'wicket_import_batches',
+        'wicket_import_packages',
+        'wicket_import_package_steps',
+        'wicket_import_locks',
+    ];
+
+    public const REQUIRED_COLUMNS = [
+        'wicket_import_staged_records' => ['key_hash', 'check_status', 'check_message'],
+        'wicket_import_batches' => [
+            'options', 'file_state', 'file_summary', 'ingest_offset', 'ingest_row_no',
+            'ingest', 'check_state', 'checked_at', 'check_summary',
+        ],
+        'wicket_import_packages' => ['origin', 'auto_advance'],
+    ];
+
+    public const REQUIRED_INDEXES = [
+        'wicket_import_staged_records' => ['idx_session_import_row', 'idx_session_check_row', 'idx_session_key_hash'],
+    ];
+
+    /** Value this request wrote to the lock row, so release never frees another request's lock. */
+    private static ?string $lockValue = null;
+
+    /**
      * Check schema version and run install/migration if needed.
      *
      * Surface a visible drift warning when the installed version lags behind
@@ -22,33 +60,7 @@ class DbInstaller
     {
         $installed_version = get_option(self::DB_VERSION_OPTION);
         if ($installed_version !== WICKET_IMPORT_DB_VERSION) {
-            self::createTables();
-            self::retireOrphanUploadBatches();
-
-            // Only record the new version once the package tables really exist:
-            // if dbDelta failed (or a restore brought the option back without the
-            // tables), leaving the option stale makes the next request retry the
-            // migration instead of silently querying missing tables.
-            if (!self::packageTablesExist()) {
-                self::seedDefaultMappings();
-
-                return;
-            }
-
-            update_option(self::DB_VERSION_OPTION, WICKET_IMPORT_DB_VERSION);
-            // Backfill the session-expiry cron on upgrade so installs activated
-            // before Task 38.3 land the schedule without a manual re-activation
-            // (register_activation_hook only fires on activate). Idempotent.
-            \WicketImporter\WicketImporter::scheduleSessionExpiry();
-            // Remember the previous version so the admin notice can show
-            // "from -> to" and remind the admin about DV recreation. The
-            // option is updated below; the transient is the dismissable surface.
-            if (is_string($installed_version) && $installed_version !== '' && $installed_version !== WICKET_IMPORT_DB_VERSION) {
-                set_transient('wicket_importer_db_drift', [
-                    'from' => $installed_version,
-                    'to' => WICKET_IMPORT_DB_VERSION,
-                ], 5 * MINUTE_IN_SECONDS);
-            }
+            self::migrate(is_string($installed_version) ? $installed_version : '');
         }
 
         /*
@@ -61,6 +73,176 @@ class DbInstaller
          * is safe to run on every admin/CLI request: one option read.
          */
         self::seedDefaultMappings();
+    }
+
+    /**
+     * Run the migration to WICKET_IMPORT_DB_VERSION, one request at a time.
+     *
+     * Returns 'migrated' when this request migrated and recorded the version,
+     * 'locked' when another request holds the lock (this request writes no
+     * schema change and the next request retries), or 'incomplete' when dbDelta
+     * ran but columns, indexes or tables are still missing. The version is
+     * recorded only after the verification passes, so an incomplete run is
+     * retried on the next request instead of being hidden behind a current
+     * version.
+     *
+     * @return 'migrated'|'locked'|'incomplete'
+     */
+    public static function migrate(string $installed_version = ''): string
+    {
+        if (!self::acquireMigrationLock()) {
+            return 'locked';
+        }
+
+        try {
+            self::createTables();
+
+            if (self::schemaIssues() !== []) {
+                return 'incomplete';
+            }
+
+            self::retireOrphanUploadBatches();
+
+            update_option(self::DB_VERSION_OPTION, WICKET_IMPORT_DB_VERSION);
+            // Backfill the session-expiry cron on upgrade so installs activated
+            // before Task 38.3 land the schedule without a manual re-activation
+            // (register_activation_hook only fires on activate). Idempotent.
+            \WicketImporter\WicketImporter::scheduleSessionExpiry();
+            // Remember the previous version so the admin notice can show
+            // "from -> to" and remind the admin about DV recreation. The
+            // transient is the dismissable surface.
+            if ($installed_version !== '' && $installed_version !== WICKET_IMPORT_DB_VERSION) {
+                set_transient('wicket_importer_db_drift', [
+                    'from' => $installed_version,
+                    'to' => WICKET_IMPORT_DB_VERSION,
+                ], 5 * MINUTE_IN_SECONDS);
+            }
+
+            return 'migrated';
+        } finally {
+            self::releaseMigrationLock();
+        }
+    }
+
+    /**
+     * Everything the current schema needs that the database does not have yet.
+     * An empty list means the schema is complete. Each entry names the missing
+     * table, column or index.
+     *
+     * @return list<string>
+     */
+    public static function schemaIssues(): array
+    {
+        global $wpdb;
+
+        $issues = [];
+        $present = [];
+
+        foreach (self::REQUIRED_TABLES as $table) {
+            $full = $wpdb->prefix . $table;
+            $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($full)));
+            if ($found) {
+                $present[$table] = $full;
+            } else {
+                $issues[] = 'table ' . $table;
+            }
+        }
+
+        foreach (self::REQUIRED_COLUMNS as $table => $columns) {
+            if (!isset($present[$table])) {
+                continue;
+            }
+            $have = array_map('strtolower', (array) $wpdb->get_col("SHOW COLUMNS FROM {$present[$table]}", 0));
+            foreach ($columns as $column) {
+                if (!in_array($column, $have, true)) {
+                    $issues[] = 'column ' . $table . '.' . $column;
+                }
+            }
+        }
+
+        foreach (self::REQUIRED_INDEXES as $table => $indexes) {
+            if (!isset($present[$table])) {
+                continue;
+            }
+            $have = [];
+            foreach ((array) $wpdb->get_results("SHOW INDEX FROM {$present[$table]}", ARRAY_A) as $row) {
+                $have[] = (string) ($row['Key_name'] ?? '');
+            }
+            foreach ($indexes as $index) {
+                if (!in_array($index, $have, true)) {
+                    $issues[] = 'index ' . $table . '.' . $index;
+                }
+            }
+        }
+
+        return $issues;
+    }
+
+    /**
+     * Take the migration lock without waiting. True when this request now holds it.
+     *
+     * An expired lock (a crashed request) is taken over with a conditional UPDATE on
+     * the exact expired value, so only one request wins the takeover.
+     */
+    private static function acquireMigrationLock(): bool
+    {
+        global $wpdb;
+
+        $now = time();
+        $value = (string) ($now + self::MIGRATION_LOCK_TTL);
+
+        $inserted = (int) $wpdb->query($wpdb->prepare(
+            "INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+            self::MIGRATION_LOCK_OPTION,
+            $value
+        ));
+        if ($inserted === 1) {
+            self::$lockValue = $value;
+
+            return true;
+        }
+
+        $held = $wpdb->get_var($wpdb->prepare(
+            "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+            self::MIGRATION_LOCK_OPTION
+        ));
+        if ($held === null || (int) $held > $now) {
+            return false;
+        }
+
+        $taken = (int) $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+            $value,
+            self::MIGRATION_LOCK_OPTION,
+            (string) $held
+        ));
+        if ($taken === 1) {
+            self::$lockValue = $value;
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Free the lock this request holds. A request whose lock expired and was taken
+     * over leaves the new holder's row alone.
+     */
+    private static function releaseMigrationLock(): void
+    {
+        global $wpdb;
+
+        if (self::$lockValue === null) {
+            return;
+        }
+
+        $wpdb->query($wpdb->prepare(
+            "DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+            self::MIGRATION_LOCK_OPTION,
+            self::$lockValue
+        ));
+        self::$lockValue = null;
     }
 
     /**
@@ -91,24 +273,6 @@ class DbInstaller
                AND orphan.phase1_needs_review = 0
                AND newer.id IS NOT NULL"
         );
-    }
-
-    /**
-     * True when both package tables exist (the migration target).
-     */
-    private static function packageTablesExist(): bool
-    {
-        global $wpdb;
-
-        foreach (['wicket_import_packages', 'wicket_import_package_steps'] as $table) {
-            $full = $wpdb->prefix . $table;
-            $found = $wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($full)));
-            if (!$found) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     /**
@@ -169,6 +333,7 @@ class DbInstaller
         $batches_table = $wpdb->prefix . 'wicket_import_batches';
         $packages_table = $wpdb->prefix . 'wicket_import_packages';
         $package_steps_table = $wpdb->prefix . 'wicket_import_package_steps';
+        $locks_table = $wpdb->prefix . 'wicket_import_locks';
         $collate = $wpdb->get_charset_collate();
 
         $staged_sql = "CREATE TABLE {$staged_table} (
@@ -192,13 +357,19 @@ class DbInstaller
   discrepancy_amount decimal(10,2) DEFAULT NULL,
   created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   processed_at datetime DEFAULT NULL,
+  key_hash char(40) DEFAULT NULL,
+  check_status varchar(12) DEFAULT NULL,
+  check_message text DEFAULT NULL,
   PRIMARY KEY  (id),
   KEY idx_session (session_id),
   KEY idx_session_validation (session_id, validation_status),
   KEY idx_session_import (session_id, import_status),
   KEY idx_session_created (session_id, created_at),
   KEY idx_batch (batch_id),
-  KEY idx_batch_status (batch_id, import_status)
+  KEY idx_batch_status (batch_id, import_status),
+  KEY idx_session_import_row (session_id, import_status, row_index),
+  KEY idx_session_check_row (session_id, check_status, row_index),
+  KEY idx_session_key_hash (session_id, key_hash)
 ) {$collate};";
 
         $batches_sql = "CREATE TABLE {$batches_table} (
@@ -228,6 +399,15 @@ class DbInstaller
   phase2_started_at datetime DEFAULT NULL,
   phase2_completed_at datetime DEFAULT NULL,
   finished_at datetime DEFAULT NULL,
+  options longtext DEFAULT NULL,
+  file_state varchar(20) DEFAULT NULL,
+  file_summary longtext DEFAULT NULL,
+  ingest_offset bigint(20) DEFAULT NULL,
+  ingest_row_no int(11) DEFAULT NULL,
+  ingest longtext DEFAULT NULL,
+  check_state varchar(12) DEFAULT NULL,
+  checked_at datetime DEFAULT NULL,
+  check_summary longtext DEFAULT NULL,
   PRIMARY KEY  (id),
   UNIQUE KEY uniq_batch_id (batch_id),
   KEY idx_session (session_id),
@@ -246,6 +426,8 @@ class DbInstaller
   created_at datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at datetime DEFAULT NULL,
   finished_at datetime DEFAULT NULL,
+  origin text DEFAULT NULL,
+  auto_advance tinyint(1) DEFAULT 0,
   PRIMARY KEY  (id),
   UNIQUE KEY uniq_package_id (package_id),
   KEY idx_status (status),
@@ -273,11 +455,22 @@ class DbInstaller
   KEY idx_batch (batch_id)
 ) {$collate};";
 
+        // One row per held package lock (the one-package-at-a-time rule).
+        $locks_sql = "CREATE TABLE {$locks_table} (
+  lock_key varchar(64) NOT NULL,
+  owner_token varchar(64) NOT NULL,
+  package_id bigint(20) unsigned NOT NULL DEFAULT 0,
+  beat int(10) unsigned NOT NULL DEFAULT 0,
+  expires_at datetime NOT NULL,
+  PRIMARY KEY  (lock_key)
+) {$collate};";
+
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         dbDelta($staged_sql);
         dbDelta($batches_sql);
         dbDelta($packages_sql);
         dbDelta($package_steps_sql);
+        dbDelta($locks_sql);
     }
 
     /**
