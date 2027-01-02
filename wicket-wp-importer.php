@@ -18,7 +18,7 @@ if (!defined('ABSPATH')) {
 
 // Constants
 define('WICKET_IMPORT_VERSION', get_file_data(__FILE__, ['Version' => 'Version'], false)['Version']);
-define('WICKET_IMPORT_DB_VERSION', '1.7.0');
+define('WICKET_IMPORT_DB_VERSION', '1.8.0');
 define('WICKET_IMPORT_PATH', plugin_dir_path(__FILE__));
 define('WICKET_IMPORT_URL', plugin_dir_url(__FILE__));
 define('WICKET_IMPORT_BASENAME', plugin_basename(__FILE__));
@@ -109,3 +109,9 @@ add_action('plugins_loaded', static function (): void {
 });
 register_deactivation_hook(__FILE__, [WicketImporter\WicketImporter::class, 'clearSessionExpiry']);
 add_action('wicket_import_expire_stale_sessions', [WicketImporter\WicketImporter::class, 'expireStaleSessions']);
+
+// `wp wicket-import migrate` runs the database migration on purpose and reports the result.
+if (defined('WP_CLI') && WP_CLI) {
+    WP_CLI::add_command('wicket-import migrate', WicketImporter\CLI\MigrateCommand::class);
+    WP_CLI::add_command('wicket-import package', WicketImporter\CLI\PackageCommand::class);
+}

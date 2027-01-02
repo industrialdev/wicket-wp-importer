@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace WicketImporter\BulkImport\Package;
 
 use WicketImporter\BulkImport\Flows;
+use WicketImporter\BulkImport\Subscriptions\BatchProcessor;
 use WicketImporter\BulkImport\UploadStager;
 use WicketImporter\WicketImporter as Plugin;
 use WP_Error;
@@ -103,6 +104,13 @@ final class PackageService
             );
         }
 
+        // A flow that cannot run on this site is not staged. The shipped flows implement no
+        // availability check, so this never refuses them.
+        $unavailable = Flows::isPackageImportFlow($type) ? Plugin::get_instance()->BatchProcessor()->availabilityBlock($type) : null;
+        if ($unavailable !== null) {
+            return $this->error('package_step_flow_unavailable', $unavailable, 409);
+        }
+
         $label = trim((string) ($params['label'] ?? ''));
         if ($label === '') {
             $label = $type;
@@ -166,6 +174,11 @@ final class PackageService
             return $this->error('package_step_create_failed', __('The step could not be stored.', 'wicket-wp-importer'), 500);
         }
 
+        // Tell the engine which package owns the batch, and give it the step options.
+        if ($batchId !== null) {
+            Plugin::get_instance()->BatchProcessor()->setBatchOptions($batchId, ['package_id' => $packageId, 'defaults' => $config]);
+        }
+
         $this->log('Import package step added.', [
             'package_id' => $packageId,
             'step_id'    => $step['id'] ?? 0,
@@ -177,6 +190,71 @@ final class PackageService
         $package['created_step_id'] = (int) $step['id'];
 
         return $package;
+    }
+
+    /**
+     * Reserve a streaming import step before any row is staged (the hold).
+     *
+     * A streaming ingest can run for minutes. If the step row were written after the
+     * ingest, the session would be unprotected while it runs: the upload gate and the
+     * 24-hour session expiry find a session only through an open step row. This method
+     * creates the step row first, with the session ID that the ingest will use, so the
+     * existing open-step lookup protects the session from the first row. The ingest
+     * then creates the batch row with file_state 'uploading' and stages the rows.
+     *
+     * If the ingest cannot start, the caller removes the row with releaseStreamingStep().
+     *
+     * @param array<string,mixed> $params label, depends_on and config, as for addStep().
+     *
+     * @return array{step: array<string,mixed>, session_id: string}|WP_Error
+     */
+    public function reserveStreamingStep(string $packageId, string $type, array $params): array|WP_Error
+    {
+        if ($this->repository->getPackage($packageId) === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $type = trim($type);
+        if (!Flows::isPackageImportFlow($type)) {
+            return $this->error('package_step_invalid_type', sprintf('"%s" is not an import flow, so it has no file to stream.', $type), 400);
+        }
+
+        $label = trim((string) ($params['label'] ?? ''));
+        $dependsOn = array_values(array_unique(array_map('intval', (array) ($params['depends_on'] ?? []))));
+        $existingIds = array_map(static fn (array $s): int => (int) $s['id'], $this->repository->getSteps($packageId));
+        foreach ($dependsOn as $depId) {
+            if (!in_array($depId, $existingIds, true)) {
+                return $this->error(
+                    'package_step_invalid_dependency',
+                    sprintf('depends_on references step %d, which is not a step of this package.', $depId),
+                    400
+                );
+            }
+        }
+
+        $sessionId = wp_generate_uuid4();
+        $step = $this->repository->addStep($packageId, [
+            'step_type'  => $type,
+            'label'      => $label !== '' ? $label : $type,
+            'depends_on' => $dependsOn,
+            'config'     => is_array($params['config'] ?? null) ? $params['config'] : [],
+            'session_id' => $sessionId,
+            'batch_id'   => null,
+        ]);
+
+        if ($step === [] || empty($step['id'])) {
+            return $this->error('package_step_create_failed', __('The step could not be stored.', 'wicket-wp-importer'), 500);
+        }
+
+        return ['step' => $step, 'session_id' => $sessionId];
+    }
+
+    /**
+     * Remove a step that reserveStreamingStep() created, when its ingest could not start.
+     */
+    public function releaseStreamingStep(string $packageId, int $stepId): void
+    {
+        $this->repository->deleteStep($packageId, $stepId);
     }
 
     /**
@@ -193,6 +271,7 @@ final class PackageService
 
         $steps = $this->syncSteps($packageId);
         $package['status'] = $this->syncPackageStatus($package, $steps);
+        $package['driver'] = $this->driverState($package, $steps);
         $package['steps'] = $this->shapeStepsForOutput($steps);
 
         return $package;
@@ -242,10 +321,32 @@ final class PackageService
                 return $this->error('package_metadata_invalid', __('metadata must be an object.', 'wicket-wp-importer'), 400);
             }
             $update['metadata'] = $fields['metadata'];
+            // The wizard replaces its own keys. The halted flag belongs to Halt and Resume.
+            unset($update['metadata']['halted']);
+            $current = $this->repository->getPackage($packageId);
+            if (!empty($current['metadata']['halted'])) {
+                $update['metadata']['halted'] = true;
+            }
+            if ($update['metadata'] === []) {
+                $update['metadata'] = null;
+            }
+        }
+        if (array_key_exists('auto_advance', $fields)) {
+            $update['auto_advance'] = (bool) $fields['auto_advance'];
         }
 
         if ($update !== []) {
             $this->repository->updatePackage($packageId, $update);
+        }
+
+        // The opt-in driver: switching it on queues a tick, so an idle package starts by itself.
+        // Switching it off removes the queued tick.
+        if (array_key_exists('auto_advance', $update)) {
+            if ($update['auto_advance']) {
+                PackageDriver::scheduleTick($packageId);
+            } elseif (function_exists('as_unschedule_all_actions')) {
+                \as_unschedule_all_actions(PackageDriver::TICK_HOOK, [$packageId]);
+            }
         }
 
         return $this->getPackage($packageId) ?? [];
@@ -348,6 +449,14 @@ final class PackageService
         if ($package === null) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
         }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
+        }
+        $haltBlock = $this->haltBlock($package);
+        if ($haltBlock !== null) {
+            return $haltBlock;
+        }
 
         $steps = $this->syncSteps($packageId);
         $step = $this->findStep($steps, $stepId);
@@ -407,6 +516,14 @@ final class PackageService
         $package = $this->repository->getPackage($packageId);
         if ($package === null) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
+        }
+        $haltBlock = $this->haltBlock($package);
+        if ($haltBlock !== null) {
+            return $haltBlock;
         }
 
         $steps = $this->syncSteps($packageId);
@@ -499,8 +616,17 @@ final class PackageService
      */
     public function retryStep(string $packageId, int $stepId): array|WP_Error
     {
-        if ($this->repository->getPackage($packageId) === null) {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
             return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
+        }
+        $haltBlock = $this->haltBlock($package);
+        if ($haltBlock !== null) {
+            return $haltBlock;
         }
 
         $steps = $this->syncSteps($packageId);
@@ -534,18 +660,29 @@ final class PackageService
             return $this->error('package_step_running', __('This step is already queued or running.', 'wicket-wp-importer'), 409);
         }
 
+        // One package at a time on a site.
+        $locked = $this->takeLock($packageId);
+        if ($locked !== null) {
+            return $locked;
+        }
+
         $reset = $staging->resetFailedForRetry($sessionId);
         if ($reset === 0) {
+            $this->settleLock($packageId);
+
             return $this->error('package_step_nothing_to_retry', __('This step has no failed rows to retry.', 'wicket-wp-importer'), 409);
         }
 
         if ($batchProcessor->reopenForRetry($sessionId) === null) {
+            $this->settleLock($packageId);
+
             return $this->error('package_step_retry_unavailable', __('The batch for this step could not be re-opened for a retry.', 'wicket-wp-importer'), 409);
         }
 
         $batchId = $batchProcessor->startChainOnUploadBatch($sessionId);
         if ($batchId === null) {
             $batchProcessor->rollbackReopenedBatch($sessionId);
+            $this->settleLock($packageId);
 
             return $this->error('package_step_retry_unavailable', __('The retry could not be scheduled; try again.', 'wicket-wp-importer'), 409);
         }
@@ -700,6 +837,279 @@ final class PackageService
     }
 
     /**
+     * What the screen shows about the server-side driver: whether it is on, whether the package
+     * was halted, and the step that stops the package. advance() starts no step after a step
+     * that ended 'failed' or 'completed_with_failures', so that step is why a driven package
+     * stands still.
+     *
+     * @param array<string,mixed>       $package A shaped package.
+     * @param list<array<string,mixed>> $steps   Synced steps.
+     *
+     * @return array{mode: string, auto_advance: bool, halted: bool, stopped_by: array{step_id: int, status: string}|null}
+     */
+    private function driverState(array $package, array $steps): array
+    {
+        $stoppedBy = null;
+        foreach ($steps as $step) {
+            if (in_array($step['status'], ['failed', 'completed_with_failures'], true)) {
+                $stoppedBy = ['step_id' => (int) $step['id'], 'status' => (string) $step['status']];
+                break;
+            }
+        }
+
+        $auto = !empty($package['auto_advance']);
+
+        return [
+            'mode'         => $auto ? 'auto' : 'manual',
+            'auto_advance' => $auto,
+            'halted'       => !empty($package['metadata']['halted']),
+            'stopped_by'   => $stoppedBy,
+        ];
+    }
+
+    /**
+     * Take the site's package lock for a package, or refuse because another package holds it.
+     * Returns null when the package holds the lock now, or when the lock is off.
+     */
+    private function takeLock(string $packageId): ?WP_Error
+    {
+        if (PackageLock::acquire($packageId)) {
+            return null;
+        }
+
+        $holder = PackageLock::holder();
+        $other = $holder !== null ? $this->repository->getPackage($holder['package_id']) : null;
+
+        return $this->error(
+            'package_locked',
+            sprintf(
+                /* translators: %s: the name of the package that is running. */
+                __('Another import package ("%s") is running on this site. Wait until it finishes or halts, then try again.', 'wicket-wp-importer'),
+                (string) ($other['name'] ?? __('unknown', 'wicket-wp-importer'))
+            ),
+            409
+        );
+    }
+
+    /**
+     * Release the package lock when no chain of the package is running and nothing will start
+     * one by itself.
+     *
+     * The lock stays while an import step runs, and between steps of a driven package whose
+     * next step is ready to start. It is released when the package is idle, done, failed,
+     * halted, or waits for an operator's Accept. Another package may then start. After the
+     * Accept, the package takes the lock again when its next step starts.
+     */
+    public function settleLock(string $packageId): void
+    {
+        if (!PackageLock::enabled()) {
+            return;
+        }
+
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            PackageLock::release($packageId);
+
+            return;
+        }
+
+        // A halted package runs no chain, so it holds no lock.
+        if (!empty($package['metadata']['halted'])) {
+            PackageLock::release($packageId);
+
+            return;
+        }
+
+        $steps = $this->syncSteps($packageId);
+        foreach ($steps as $step) {
+            if ($step['status'] === 'running' && Flows::isPackageImportFlow($step['step_type'])) {
+                return;
+            }
+        }
+
+        $driven = !empty($package['auto_advance']) && empty($package['metadata']['halted']);
+        if ($driven && $this->nextRunnableImportStep($steps) !== null) {
+            return;
+        }
+
+        PackageLock::release($packageId);
+    }
+
+    /**
+     * The step that advance() would start next, when it is an import step and nothing blocks it.
+     *
+     * @param list<array<string,mixed>> $steps
+     *
+     * @return array<string,mixed>|null
+     */
+    private function nextRunnableImportStep(array $steps): ?array
+    {
+        foreach ($steps as $step) {
+            if (in_array($step['status'], ['completed', 'skipped'], true)) {
+                continue;
+            }
+
+            // The first unfinished step decides, as in advance().
+            $runnable = $step['status'] === 'pending'
+                && Flows::isPackageImportFlow($step['step_type'])
+                && $this->blockingDependencies($steps, $step) === [];
+
+            return $runnable ? $step : null;
+        }
+
+        return null;
+    }
+
+    /**
+     * Halt a package: stop it at the next chunk boundary.
+     *
+     * The flag goes first, so a chunk that starts from now on stops at once. Then the queued
+     * chunk actions of the package's steps and its queued tick are cancelled one by one, each
+     * with its exact arguments (never a cancel-all with empty arguments, which would cancel the
+     * chunks of other flows). A chunk that runs now finishes its rows. Halt works on a package of
+     * another site and while another package holds the lock: it writes only the flag and removes
+     * queued actions of this package.
+     *
+     * @return array<string,mixed>|WP_Error
+     */
+    public function halt(string $packageId): array|WP_Error
+    {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $this->repository->setHalted($packageId, true);
+
+        if (function_exists('as_get_scheduled_actions') && function_exists('as_unschedule_action')) {
+            $sessions = [];
+            foreach ($this->repository->getSteps($packageId) as $step) {
+                if (!empty($step['session_id'])) {
+                    $sessions[(string) $step['session_id']] = true;
+                }
+            }
+            $queued = \as_get_scheduled_actions([
+                'hook'     => 'wicket_import_process_chunk',
+                'status'   => \ActionScheduler_Store::STATUS_PENDING,
+                'per_page' => -1,
+            ]);
+            foreach ($queued as $action) {
+                $args = (array) $action->get_args();
+                if (isset($args[1], $sessions[(string) $args[1]])) {
+                    \as_unschedule_action('wicket_import_process_chunk', $args);
+                }
+            }
+            \as_unschedule_action(PackageDriver::TICK_HOOK, [$packageId]);
+        }
+
+        PackageLock::release($packageId);
+
+        return $this->getPackage($packageId) ?? $package;
+    }
+
+    /**
+     * Resume a halted package: clear the flag, then advance. A step that stalled under the halt
+     * restarts through the same stalled-step rule as advance(). A driven package gets a tick.
+     *
+     * @return array<string,mixed>|WP_Error
+     */
+    public function resume(string $packageId): array|WP_Error
+    {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+        $originBlock = $this->originBlock($package);
+        if ($originBlock !== null) {
+            return $originBlock;
+        }
+        if (empty($package['metadata']['halted'])) {
+            return $this->error('package_not_halted', __('This package is not halted.', 'wicket-wp-importer'), 409);
+        }
+
+        $this->repository->setHalted($packageId, false);
+        $result = $this->advance($packageId);
+        if (is_wp_error($result)) {
+            // The package stays resumed but did not start: put the flag back so the state is clear.
+            $this->repository->setHalted($packageId, true);
+
+            return $result;
+        }
+        if (!empty($package['auto_advance'])) {
+            PackageDriver::scheduleTick($packageId);
+        }
+
+        return $result;
+    }
+
+    /**
+     * Accept that this site is the new home of a package created on another site (a moved or
+     * cloned site). Stamps the package with this site's origin and clears only this package's own
+     * lock. Another package's lock stays.
+     *
+     * @return array<string,mixed>|WP_Error
+     */
+    public function moveOrigin(string $packageId): array|WP_Error
+    {
+        $package = $this->repository->getPackage($packageId);
+        if ($package === null) {
+            return $this->error('package_not_found', __('Import package not found.', 'wicket-wp-importer'), 404);
+        }
+
+        $this->repository->updatePackage($packageId, ['origin' => OriginStamp::current()]);
+        PackageLock::release($packageId);
+
+        return $this->getPackage($packageId) ?? $package;
+    }
+
+    /**
+     * Refuse a run, advance or retry on a halted package. Resume is the way back.
+     *
+     * @param array<string,mixed> $package A shaped package.
+     */
+    private function haltBlock(array $package): ?WP_Error
+    {
+        if (empty($package['metadata']['halted'])) {
+            return null;
+        }
+
+        return $this->error('package_halted', __('This package is halted. Resume it first.', 'wicket-wp-importer'), 409);
+    }
+
+    /**
+     * Refuse an action on a package that was created on another site.
+     *
+     * A database copied from production to staging carries its packages. Resuming one there
+     * could write to the live MDP, which cannot be undone, so the action ends before any
+     * write. Returns null when the package belongs to this site, when the check is off
+     * (constant WICKET_IMPORT_ORIGIN_CHECK set to false) or when the package has no stamp.
+     *
+     * @param array<string,mixed> $package A shaped package.
+     */
+    private function originBlock(array $package): ?WP_Error
+    {
+        if (!OriginStamp::enabled()) {
+            return null;
+        }
+
+        $stored = is_array($package['origin'] ?? null) ? $package['origin'] : null;
+        $different = OriginStamp::differences($stored);
+        if ($different === []) {
+            return null;
+        }
+
+        return $this->error(
+            'package_origin_mismatch',
+            sprintf(
+                /* translators: %s: comma-separated list of what differs, for example "site_url, db_hash". */
+                __('This package was created on another site (%s differs). It does not run here. Use "Move to this site" only if you moved this site on purpose.', 'wicket-wp-importer'),
+                implode(', ', $different)
+            ),
+            409
+        );
+    }
+
+    /**
      * Sync every step of a package with the engine and return the fresh list.
      *
      * @return list<array<string,mixed>>
@@ -742,6 +1152,13 @@ final class PackageService
         $batch = $plugin->BatchProcessor()->getBatchBySession($sessionId);
         $summary = $plugin->StagingTable()->getImportSummary($sessionId);
         $invalid = (int) ($plugin->StagingTable()->getValidationSummary($sessionId)['invalid'] ?? 0);
+        // A streaming session (file_state set) also reports the rows that validation
+        // skipped, so the step status can count them as unsuccessful. Every other
+        // session passes null and keeps the rule of release 1.0.76.
+        $streaming = ($batch['file_state'] ?? null) !== null && ($batch['file_state'] ?? '') !== '';
+        $validationSkipped = static fn (): ?int => $streaming
+            ? array_sum($plugin->StagingTable()->countValidationSkips($sessionId))
+            : null;
 
         // Only valid/warning rows are claimable; invalid rows stay 'pending'
         // forever and must not hold the step in a running state.
@@ -758,10 +1175,10 @@ final class PackageService
         } elseif (in_array($batchStatus, ['failed', 'abandoned', 'cleared'], true)) {
             // Engine abort / cleared session: the step failed even if rows are
             // still pending (a package retry can re-open the batch).
-            $summaryOut = $this->importResultSummary($summary, $invalid);
+            $summaryOut = $this->importResultSummary($summary, $invalid, $validationSkipped());
             $newStatus = 'failed';
         } elseif (in_array($batchStatus, ['completed', 'pending_review'], true)) {
-            $summaryOut = $this->importResultSummary($summary, $invalid);
+            $summaryOut = $this->importResultSummary($summary, $invalid, $validationSkipped());
             $newStatus = $this->statusForFinishedRun($summaryOut);
         } elseif ($importablePending > 0) {
             // Importable rows still pending: uploaded but not started, or the
@@ -776,7 +1193,7 @@ final class PackageService
             if (!$plugin->BatchProcessor()->hasPendingChunk($sessionId)) {
                 $plugin->BatchProcessor()->finishRunBySession($sessionId, 'completed');
                 $summary = $plugin->StagingTable()->getImportSummary($sessionId);
-                $summaryOut = $this->importResultSummary($summary, $invalid);
+                $summaryOut = $this->importResultSummary($summary, $invalid, $validationSkipped());
                 $newStatus = $this->statusForFinishedRun($summaryOut);
             } else {
                 $newStatus = 'running';
@@ -816,6 +1233,29 @@ final class PackageService
      */
     private function startImportStep(array $step): true|WP_Error
     {
+        // One package at a time on a site: take the lock before the step starts. If the start
+        // is refused for another reason, release it again when no chain runs.
+        $packageId = (string) ($step['package_id'] ?? '');
+        $locked = $this->takeLock($packageId);
+        if ($locked !== null) {
+            return $locked;
+        }
+
+        $result = $this->beginImportStep($step);
+        if (is_wp_error($result)) {
+            $this->settleLock($packageId);
+        }
+
+        return $result;
+    }
+
+    /**
+     * The body of startImportStep(), after the package lock is taken.
+     *
+     * @param array<string,mixed> $step
+     */
+    private function beginImportStep(array $step): true|WP_Error
+    {
         $sessionId = (string) ($step['session_id'] ?? '');
         if ($sessionId === '') {
             return $this->error('package_step_no_session', __('This import step has no staged session.', 'wicket-wp-importer'), 409);
@@ -823,6 +1263,23 @@ final class PackageService
 
         $plugin = Plugin::get_instance();
         $batchProcessor = $plugin->BatchProcessor();
+
+        // A flow that cannot run on this site does not start. The shipped flows implement no
+        // availability check, so this never refuses them.
+        $unavailable = $batchProcessor->availabilityBlock((string) ($step['step_type'] ?? ''));
+        if ($unavailable !== null) {
+            return $this->error('package_step_flow_unavailable', $unavailable, 409);
+        }
+
+        // File-ready guard: a streaming step cannot start while its file is still being
+        // read. A step without file_state (every shipped step) is never refused.
+        $block = $batchProcessor->fileBlockForSession($sessionId, (string) ($step['step_type'] ?? ''));
+        if ($block === BatchProcessor::FILE_NOT_READY) {
+            return $this->error('package_step_file_not_ready', __('The file of this step is still being read. Wait until it is ready, then run the step.', 'wicket-wp-importer'), 409);
+        }
+        if ($block === BatchProcessor::FILE_STATE_UNREADABLE) {
+            return $this->error('package_step_file_state_unreadable', __('The state of this step\'s file could not be read. Try again.', 'wicket-wp-importer'), 409);
+        }
 
         // Single-chain guard: never schedule a second chain while one is
         // queued or a worker holds claimed rows.
@@ -850,6 +1307,10 @@ final class PackageService
                 409
             );
         }
+
+        // A step added before the options existed, or reserved for a streaming ingest, gets its
+        // package marker when it starts. The step options stay as they are.
+        $batchProcessor->setBatchOptions($batchId, ['package_id' => (string) ($step['package_id'] ?? '')]);
 
         $this->repository->updateStep((int) $step['id'], [
             'status'      => 'running',
@@ -1119,8 +1580,12 @@ final class PackageService
      */
     private function statusForFinishedRun(array $summary): string
     {
-        $succeeded = $summary['imported'] + $summary['updated'] + $summary['skipped'];
-        $unsuccessful = $summary['failed'] + $summary['needs_review'] + $summary['email_conflict'];
+        // A streaming session reports the rows that validation skipped. They are
+        // 'skipped' rows, but the import never ran for them, so they are unsuccessful.
+        // A session without the key (every legacy session) keeps the 1.0.76 rule.
+        $validationSkipped = (int) ($summary['validation_skipped'] ?? 0);
+        $succeeded = $summary['imported'] + $summary['updated'] + $summary['skipped'] - $validationSkipped;
+        $unsuccessful = $summary['failed'] + $summary['needs_review'] + $summary['email_conflict'] + $validationSkipped;
 
         if ($succeeded === 0) {
             return 'failed';
@@ -1137,9 +1602,9 @@ final class PackageService
      *
      * @return array<string,int>
      */
-    private function importResultSummary(array $summary, int $invalid = 0): array
+    private function importResultSummary(array $summary, int $invalid = 0, ?int $validationSkipped = null): array
     {
-        return [
+        $result = [
             'total'                    => array_sum($summary),
             'imported'                 => (int) ($summary['imported'] ?? 0),
             'updated'                  => (int) ($summary['updated'] ?? 0),
@@ -1151,6 +1616,13 @@ final class PackageService
             'pending'                  => (int) ($summary['pending'] ?? 0),
             'invalid'                  => $invalid,
         ];
+
+        // Only a streaming session adds the key, so a legacy step keeps its stored shape.
+        if ($validationSkipped !== null) {
+            $result['validation_skipped'] = $validationSkipped;
+        }
+
+        return $result;
     }
 
     private function log(string $message, array $context = []): void

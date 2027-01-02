@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace WicketImporter\BulkImport\Subscriptions;
 
 use WicketImporter\BulkImport\Database\ImportStagingTable;
+use WicketImporter\BulkImport\FlowRegistry;
 use WicketImporter\BulkImport\Flows;
+use WicketImporter\BulkImport\Package\PackageLock;
+use WicketImporter\BulkImport\Package\PackageRepository;
 use WicketImporter\Services\Logger;
 use WicketImporter\Support\CsvStorage;
 use WicketImporter\Support\Json;
@@ -41,6 +44,9 @@ use WP_Error;
  */
 final class BatchProcessor
 {
+    /** The package that owns the chunk in progress, or '' when none does. */
+    private string $chunkPackageId = '';
+
     /**
      * @var non-empty-string
      */
@@ -51,6 +57,12 @@ final class BatchProcessor
      * WicketImporter::plugin_setup(); the callback is processChunk().
      */
     public const CHUNK_HOOK = 'wicket_import_process_chunk';
+
+    /**
+     * Why a session's run may not start or continue (see fileStateBlock()).
+     */
+    public const FILE_NOT_READY = 'file_not_ready';
+    public const FILE_STATE_UNREADABLE = 'file_state_unreadable';
 
     public function __construct(
         private readonly ?RowProcessor $rowProcessor = null,
@@ -171,6 +183,36 @@ final class BatchProcessor
             ['batch_id' => $batchId, 'status' => $status],
             array_intersect_key($stats, array_flip($allowed))
         ));
+
+        $this->announceFinished($batchId, null, $status);
+    }
+
+    /**
+     * Tell listeners that a batch ended, with the action wicket_import_batch_finished
+     * (batch ID, session ID, status). The package driver listens, to release the package lock
+     * and queue the next tick. A listener ignores a batch that no package step owns.
+     */
+    private function announceFinished(?string $batchId, ?string $sessionId, string $status): void
+    {
+        if (!has_action('wicket_import_batch_finished')) {
+            return;
+        }
+
+        global $wpdb;
+        if ($sessionId === null && $batchId !== null) {
+            $sessionId = (string) $wpdb->get_var($wpdb->prepare(
+                'SELECT session_id FROM ' . $wpdb->prefix . self::TABLE . ' WHERE batch_id = %s',
+                $batchId
+            ));
+        }
+        if ($batchId === null && $sessionId !== null) {
+            $batchId = (string) $wpdb->get_var($wpdb->prepare(
+                'SELECT batch_id FROM ' . $wpdb->prefix . self::TABLE . ' WHERE session_id = %s ORDER BY id DESC LIMIT 1',
+                $sessionId
+            ));
+        }
+
+        do_action('wicket_import_batch_finished', (string) $batchId, (string) $sessionId, $status);
     }
 
     /**
@@ -203,6 +245,8 @@ final class BatchProcessor
             $formats,
             ['%s']
         );
+
+        $this->announceFinished(null, $sessionId, $status);
     }
 
     /**
@@ -481,6 +525,15 @@ final class BatchProcessor
             return null;
         }
 
+        // A streaming session whose file is still being read must not start a chain, and
+        // neither must a flow that cannot run on this site.
+        if ($this->fileStateBlock($batch) !== null) {
+            return null;
+        }
+        if ($this->availabilityBlock((string) ($batch['import_flow'] ?? '')) !== null) {
+            return null;
+        }
+
         // Single-chain guard: never schedule a second chain for a session that
         // already has a chunk queued. The caller-owned isSessionRunning check
         // is deliberately NOT here: the kick route must be able to re-arm a
@@ -490,7 +543,8 @@ final class BatchProcessor
             return null;
         }
 
-        $this->scheduleNextChunk($batchId, $sessionId, 1);
+        // The first chunk of a chain is attempt 2, as before.
+        $this->scheduleNextChunk($batchId, $sessionId, 2);
 
         return $batchId;
     }
@@ -861,21 +915,7 @@ final class BatchProcessor
      */
     public function processChunk(string $batchId, string $sessionId, int $attempt = 1): void
     {
-        // Reschedule cap (22.3): the chain must terminate within the expected
-        // chunk count plus a small headroom. Past it, rows are not reaching a
-        // terminal status; abort instead of looping forever.
-        if ($attempt > $this->maxChunks($sessionId)) {
-            $this->logger?->error('Reschedule cap exceeded; aborting the batch.', [
-                'batch_id' => $batchId, 'session_id' => $sessionId, 'attempt' => $attempt,
-            ]);
-            $this->finishRun($batchId, 'failed', []);
-
-            return;
-        }
-
-        $staging = new ImportStagingTable();
-        $chunkSize = (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
-
+        $this->chunkPackageId = '';
         // Story 12: re-read the run's human-readable label from the batch row
         // (generated once in startRun) so every chunk stamps the SAME _batch_id.
         // Read BEFORE claiming so a failed read cannot strand claimed rows, and
@@ -887,6 +927,86 @@ final class BatchProcessor
         $flow = isset($batch['import_flow']) && $batch['import_flow'] !== ''
             ? (string) $batch['import_flow']
             : Flows::CHEQUE;
+
+        // A flow whose processor implements ChunkProfile sets its own chunk size,
+        // time budget and pause. Every other flow keeps the defaults below.
+        $profile = $this->profileFor($flow);
+
+        // File-ready guard: claim no row while a streaming session's file is still
+        // being read. The chunk ends and the chain stops; a run or kick starts it again
+        // once the file is ready. A session without file_state (cheque, member and every
+        // legacy session) is never refused. If the batch row itself could not be read the
+        // flow is unknown and the chunk takes the existing path, where claimChunk fails
+        // closed on a database error.
+        $block = $this->fileStateBlock($batch === [] ? null : $batch, false, $profile !== null);
+        if ($block !== null) {
+            $this->logger?->warning('The file of this session is not ready; ending the chain without claiming rows.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'reason' => $block,
+            ]);
+
+            return;
+        }
+
+        // Availability: a flow that cannot run on this site ends the batch as failed and
+        // leaves its rows pending. The run can start again once the plugin is fixed.
+        $unavailable = $this->availabilityBlock($flow);
+        if ($unavailable !== null) {
+            $this->logger?->error('The flow is not available; ending the batch as failed.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'flow' => $flow, 'reason' => $unavailable,
+            ]);
+            $this->finishRun($batchId, 'failed', []);
+
+            return;
+        }
+
+        // A step of a package holds the site's package lock. Every chunk refreshes it. If another
+        // package holds the lock now, this chunk stops at once and claims nothing. The step then
+        // shows as stalled, and Resume starts it again when the lock is free. A batch without a
+        // package marker (cheque, member, a direct upload) never reads the lock.
+        $options = $this->batchOptions($batch === [] ? null : $batch);
+        $packageId = (string) ($options['package_id'] ?? '');
+        $this->chunkPackageId = $packageId;
+
+        // A halted package stops here: no claim, no next chunk. Resume starts the chain again.
+        if ($packageId !== '' && (new PackageRepository())->isHalted($packageId)) {
+            $this->logger?->info('Package is halted; ending the chain without claiming rows.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'package_id' => $packageId,
+            ]);
+
+            return;
+        }
+
+        if ($packageId !== '' && !PackageLock::touch($packageId)) {
+            $this->logger?->warning('Another package holds the lock; ending the chain without claiming rows.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'package_id' => $packageId,
+            ]);
+
+            return;
+        }
+
+        // Reschedule cap (22.3): the chain must terminate within the expected
+        // chunk count plus a small headroom. Past it, rows are not reaching a
+        // terminal status; abort instead of looping forever. A flow with a
+        // profile counts chunks that made no progress instead: a time budget
+        // makes a chunk finish fewer rows, so the row-count formula would abort a
+        // healthy slow run. Its attempt number resets after a chunk that finished
+        // a row (see the end of this method).
+        $capExceeded = $profile !== null
+            ? $attempt > self::RESCHEDULE_HEADROOM
+            : $attempt > $this->maxChunks($batch);
+        if ($capExceeded) {
+            $this->logger?->error('Reschedule cap exceeded; aborting the batch.', [
+                'batch_id' => $batchId, 'session_id' => $sessionId, 'attempt' => $attempt,
+            ]);
+            $this->finishRun($batchId, 'failed', []);
+
+            return;
+        }
+
+        $staging = new ImportStagingTable();
+        $chunkSize = $profile !== null
+            ? max(1, $profile->chunkSize())
+            : (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
 
         $claimed = $staging->claimChunk($sessionId, $chunkSize);
 
@@ -937,13 +1057,27 @@ final class BatchProcessor
             return;
         }
 
-        foreach ($staging->getProcessingBySession($sessionId) as $row) {
+        // Time budget (flows with a profile only): checked after each row, so a chunk
+        // always finishes at least one row and a slow flow always makes progress.
+        $deadline = $profile !== null ? microtime(true) + max(0, $profile->timeBudgetSeconds()) : null;
+        $finished = 0;
+
+        // Step options: a package step can set a default for a row column that the row
+        // leaves empty. A batch without options (every legacy session) passes rows as they are.
+        $defaults = $options['defaults'] ?? [];
+        $defaults = is_array($defaults) ? $defaults : [];
+
+        $processing = $staging->getProcessingBySession($sessionId);
+        foreach ($processing as $position => $row) {
             $stagingId = (int) ($row['id'] ?? 0);
             try {
                 // Story 12: the run's human-readable label rides on the row so
                 // adapters can stamp _batch_id on orders/subscriptions without
                 // widening the generic RowProcessor interface.
                 $row['_batch_label'] = $batchLabel;
+                if ($defaults !== []) {
+                    $row = $this->withDefaults($row, $defaults);
+                }
                 $result = $this->processRow($row, $flow);
                 $staging->updateImportResult($stagingId, $result->status, $result->message);
                 if ($result->orderId !== null) {
@@ -955,15 +1089,235 @@ final class BatchProcessor
                     $staging->updateSubscriptionIds($stagingId, $result->subscriptionIds);
                 }
             } catch (\Throwable $e) {
+                // A processor that checks its availability also stops the batch on a PHP
+                // \Error (a missing method or class): every later row would fail the same
+                // way. The current row and the claimed rows not reached go back to pending.
+                if ($e instanceof \Error && $this->processorFor($flow) instanceof ChecksAvailability) {
+                    $this->logger?->error('A row processor threw an Error; stopping the batch.', [
+                        'batch_id' => $batchId, 'row_id' => $stagingId, 'error' => $e->getMessage(),
+                    ]);
+                    $staging->releaseProcessingRows(array_map(
+                        static fn (array $remaining): int => (int) ($remaining['id'] ?? 0),
+                        array_slice($processing, $position)
+                    ));
+                    $this->finishRun($batchId, 'failed', []);
+
+                    return;
+                }
+
                 // Per-row isolation: a throw marks the row failed and the chunk continues.
                 $this->logger?->error('processRow threw; marking the row failed and continuing.', [
                     'batch_id' => $batchId, 'row_id' => $stagingId, 'error' => $e->getMessage(),
                 ]);
                 $staging->updateImportResult($stagingId, 'failed', 'Chunk processing exception: ' . $e->getMessage());
             }
+            ++$finished;
+
+            if ($deadline !== null && microtime(true) >= $deadline) {
+                // Out of time: the rows that were claimed and not reached go back to
+                // 'pending' for the next chunk.
+                $unreached = array_map(
+                    static fn (array $unreachedRow): int => (int) ($unreachedRow['id'] ?? 0),
+                    array_slice($processing, $position + 1)
+                );
+                $staging->releaseProcessingRows($unreached);
+                break;
+            }
         }
 
-        $this->scheduleNextChunk($batchId, $sessionId, $attempt);
+        if ($profile === null) {
+            $this->scheduleNextChunk($batchId, $sessionId, $attempt + 1);
+
+            return;
+        }
+
+        // A chunk that finished a row made progress: its successor starts the no-progress
+        // count again at 1. A chunk that finished none counts against the cap.
+        $this->scheduleNextChunk(
+            $batchId,
+            $sessionId,
+            $finished > 0 ? 1 : $attempt + 1,
+            max(0, $profile->pauseSeconds())
+        );
+    }
+
+    /**
+     * Merge values into a batch's options (the batches.options JSON column).
+     *
+     * The options hold what the engine needs to know about one run: the package that owns
+     * it ('package_id') and the step options that set a default for an empty row column
+     * ('defaults'). A batch without options (every legacy session) is never changed.
+     *
+     * @param array<string,mixed> $patch Keys to set. Other keys stay.
+     */
+    public function setBatchOptions(string $batchId, array $patch): void
+    {
+        global $wpdb;
+
+        $table = $wpdb->prefix . self::TABLE;
+        $current = $wpdb->get_var($wpdb->prepare("SELECT options FROM {$table} WHERE batch_id = %s", $batchId));
+        $options = is_string($current) && $current !== '' ? json_decode($current, true) : [];
+        $options = is_array($options) ? $options : [];
+
+        $merged = array_replace($options, $patch);
+        if ($merged === $options) {
+            return;
+        }
+
+        $wpdb->update($table, ['options' => wp_json_encode($merged)], ['batch_id' => $batchId], ['%s'], ['%s']);
+    }
+
+    /**
+     * The options of a batch row, decoded. Empty for a batch without options.
+     *
+     * @param array<string,mixed>|null $batch A batch row.
+     *
+     * @return array<string,mixed>
+     */
+    public function batchOptions(?array $batch): array
+    {
+        $raw = $batch['options'] ?? null;
+        if (!is_string($raw) || $raw === '') {
+            return [];
+        }
+
+        $decoded = json_decode($raw, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    /**
+     * Give a staged row the step options as defaults: a key that the row lacks, or that is
+     * empty, takes the option value. A key that the row already has stays as it is. Only
+     * scalar options apply.
+     *
+     * @param array<string,mixed> $row      A staged row.
+     * @param array<string,mixed> $defaults Step option defaults.
+     *
+     * @return array<string,mixed>
+     */
+    private function withDefaults(array $row, array $defaults): array
+    {
+        $data = $row['raw_data'] ?? null;
+        $data = is_string($data) ? json_decode($data, true) : $data;
+        $data = is_array($data) ? $data : [];
+
+        $changed = false;
+        foreach ($defaults as $key => $value) {
+            if (!is_scalar($value)) {
+                continue;
+            }
+            $have = $data[$key] ?? null;
+            if ($have === null || $have === '') {
+                $data[$key] = $value;
+                $changed = true;
+            }
+        }
+
+        if ($changed) {
+            $row['raw_data'] = wp_json_encode($data);
+        }
+
+        return $row;
+    }
+
+    /**
+     * Whether a session's file is ready for a run to start or continue.
+     *
+     * A streaming ingest writes the session's rows as 'pending' and 'valid' before it
+     * has read the whole file, so only this guard keeps a half-loaded file from being
+     * claimed. It returns null when the run may go ahead, or the reason it may not:
+     * FILE_NOT_READY (file_state is uploading, ingesting or failed) or
+     * FILE_STATE_UNREADABLE (the batch row could not be read and the flow needs the
+     * guard).
+     *
+     * Only a streaming session (file_state set) or a flow with a ChunkProfile is
+     * guarded. A batch row without the file_state column, or with a NULL value, is a
+     * legacy session and counts as ready, so the cheque and member flows never see a
+     * refusal. A database read error fails closed only when the caller knows the flow
+     * needs the guard: with an unread batch row the flow is otherwise unknown.
+     *
+     * @param array<string,mixed>|null $batch      The session's batch row, or null when there is none or the read failed.
+     * @param bool                     $readFailed True when the batch read ended in a database error.
+     * @param bool                     $guardedFlow True when the flow has a ChunkProfile.
+     */
+    public function fileStateBlock(?array $batch, bool $readFailed = false, bool $guardedFlow = false): ?string
+    {
+        if ($batch === null) {
+            return $readFailed && $guardedFlow ? self::FILE_STATE_UNREADABLE : null;
+        }
+
+        $state = $batch['file_state'] ?? null;
+        if ($state === null || $state === '' || $state === 'ready') {
+            return null;
+        }
+
+        return self::FILE_NOT_READY;
+    }
+
+    /**
+     * Read a session's batch row and decide whether its file is ready for a step of
+     * the given flow. See fileStateBlock().
+     */
+    public function fileBlockForSession(string $sessionId, string $flow): ?string
+    {
+        global $wpdb;
+
+        $batch = $this->getBatchBySession($sessionId);
+        $readFailed = $batch === null && (string) ($wpdb->last_error ?? '') !== '';
+
+        return $this->fileStateBlock($batch, $readFailed, $this->flowHasProfile($flow));
+    }
+
+    /**
+     * True when the row processor of the flow implements ChunkProfile.
+     */
+    public function flowHasProfile(string $flow): bool
+    {
+        return $this->profileFor($flow) !== null;
+    }
+
+    /**
+     * The ChunkProfile of a flow's row processor, or null when the flow has none.
+     */
+    private function profileFor(string $flow): ?ChunkProfile
+    {
+        $processor = $this->processorFor($flow);
+
+        return $processor instanceof ChunkProfile ? $processor : null;
+    }
+
+    /**
+     * The row processor of a flow: the one registered on this engine, then the one of a
+     * flow registered with FlowRegistry, then the constructor default (the cheque flow).
+     */
+    private function processorFor(string $flow): ?RowProcessor
+    {
+        return $this->flowProcessors[$flow]
+            ?? FlowRegistry::find($flow)?->processor()
+            ?? $this->rowProcessor;
+    }
+
+    /**
+     * Why a flow cannot run on this site, or null when it can.
+     *
+     * A flow is unavailable when its processor or its registered Flow implements
+     * ChecksAvailability and says so. The shipped flows implement nothing, so this is
+     * null for cheque and member. The message names the missing part.
+     */
+    public function availabilityBlock(string $flow): ?string
+    {
+        $processor = $this->processorFor($flow);
+        if ($processor instanceof ChecksAvailability && !$processor->isAvailable()) {
+            return $processor->unavailableMessage();
+        }
+
+        $registered = FlowRegistry::find($flow);
+        if ($registered !== null && !$registered->isAvailable()) {
+            return $registered->unavailableMessage();
+        }
+
+        return null;
     }
 
     /**
@@ -977,7 +1331,7 @@ final class BatchProcessor
      */
     private function processRow(array $row, string $flow = Flows::MEMBER): RowResult
     {
-        $processor = $this->flowProcessors[$flow] ?? $this->rowProcessor;
+        $processor = $this->processorFor($flow);
         if ($processor === null) {
             return RowResult::failed('No row processor configured for this batch.');
         }
@@ -991,22 +1345,26 @@ final class BatchProcessor
      * the engine is callable without a live scheduler; tests drive the chain
      * synchronously by calling processChunk directly.
      */
-    private function scheduleNextChunk(string $batchId, string $sessionId, int $attempt): void
+    private function scheduleNextChunk(string $batchId, string $sessionId, int $nextAttempt, int $delaySeconds = 0): void
     {
         if (!function_exists('as_schedule_single_action')) {
             return;
         }
 
-        \as_schedule_single_action(time(), self::CHUNK_HOOK, [$batchId, $sessionId, $attempt + 1]);
+        // A chunk that was running when the package was halted schedules no next chunk.
+        if ($this->chunkPackageId !== '' && (new PackageRepository())->isHalted($this->chunkPackageId)) {
+            return;
+        }
+
+        \as_schedule_single_action(time() + $delaySeconds, self::CHUNK_HOOK, [$batchId, $sessionId, $nextAttempt]);
     }
 
     /**
      * The maximum chunk actions a run may consume (22.3):
      * ceil(phase1_total / chunk size) + headroom.
      */
-    private function maxChunks(string $sessionId): int
+    private function maxChunks(array $batch): int
     {
-        $batch = $this->getBatchBySession($sessionId);
         $total = (int) ($batch['phase1_total'] ?? 0);
         $chunkSize = (int) apply_filters('wicket_import_chunk_size', WICKET_IMPORT_CHUNK_SIZE);
 

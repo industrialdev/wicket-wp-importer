@@ -300,6 +300,21 @@ final class UploadController
             );
         }
 
+        // A flow that cannot run on this site does not start.
+        $unavailable = $plugin->BatchProcessor()->availabilityBlock($flow);
+        if ($unavailable !== null) {
+            return $this->error('import_flow_unavailable', $unavailable, 409);
+        }
+
+        // A streaming session whose file is still being read cannot run yet.
+        if ($plugin->BatchProcessor()->fileStateBlock($flowBatch) !== null) {
+            return $this->error(
+                'import_file_not_ready',
+                __('The file of this session is still being read. Wait until it is ready, then run it.', 'wicket-wp-importer'),
+                409
+            );
+        }
+
         $batchId = $plugin->BatchProcessor()->startChainOnUploadBatch($sessionId);
         if ($batchId === null) {
             return $this->error(

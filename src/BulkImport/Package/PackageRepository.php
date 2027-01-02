@@ -86,8 +86,10 @@ final class PackageRepository
                 'metadata'            => $metadata === [] ? null : wp_json_encode($metadata),
                 'created_at'          => current_time('mysql', true),
                 'updated_at'          => current_time('mysql', true),
+                // Where this package was created. See OriginStamp.
+                'origin'              => wp_json_encode(OriginStamp::current()),
             ],
-            ['%s', '%s', '%s', '%d', '%s', '%s', '%s']
+            ['%s', '%s', '%s', '%d', '%s', '%s', '%s', '%s']
         );
 
         return $this->getPackage($packageId) ?? [];
@@ -148,6 +150,14 @@ final class PackageRepository
         if (array_key_exists('metadata', $fields)) {
             $data['metadata'] = $fields['metadata'] === null ? null : wp_json_encode($fields['metadata']);
             $formats[] = '%s';
+        }
+        if (array_key_exists('origin', $fields)) {
+            $data['origin'] = wp_json_encode($fields['origin']);
+            $formats[] = '%s';
+        }
+        if (array_key_exists('auto_advance', $fields)) {
+            $data['auto_advance'] = $fields['auto_advance'] ? 1 : 0;
+            $formats[] = '%d';
         }
 
         if ($data === []) {
@@ -291,6 +301,57 @@ final class PackageRepository
     }
 
     /**
+     * True when the package's halted flag is set. One indexed read of the metadata column.
+     */
+    public function isHalted(string $packageId): bool
+    {
+        global $wpdb;
+
+        $raw = $wpdb->get_var($wpdb->prepare(
+            "SELECT metadata FROM {$this->packagesTable} WHERE package_id = %s",
+            $packageId
+        ));
+        $decoded = is_string($raw) && $raw !== '' ? json_decode($raw, true) : null;
+
+        return is_array($decoded) && !empty($decoded['halted']);
+    }
+
+    /**
+     * Set or clear the halted flag. Read-modify-write on the metadata JSON, so the wizard's own
+     * keys stay.
+     */
+    public function setHalted(string $packageId, bool $halted): void
+    {
+        $package = $this->getPackage($packageId);
+        if ($package === null) {
+            return;
+        }
+
+        $metadata = is_array($package['metadata'] ?? null) ? $package['metadata'] : [];
+        if ($halted) {
+            $metadata['halted'] = true;
+        } else {
+            unset($metadata['halted']);
+        }
+        $this->updatePackage($packageId, ['metadata' => $metadata === [] ? null : $metadata]);
+    }
+
+    /**
+     * The package that owns a staged session through a step, or null when no package does.
+     */
+    public function getPackageIdForSession(string $sessionId): ?string
+    {
+        global $wpdb;
+
+        $packageId = $wpdb->get_var($wpdb->prepare(
+            "SELECT package_id FROM {$this->stepsTable} WHERE session_id = %s ORDER BY id DESC LIMIT 1",
+            $sessionId
+        ));
+
+        return is_string($packageId) && $packageId !== '' ? $packageId : null;
+    }
+
+    /**
      * True when this session belongs to a package step that has not finished
      * (pending, running or failed-with-rows-to-retry). Used by the run, kick and
      * session-delete routes so a package-driven session is driven by the package
@@ -341,6 +402,10 @@ final class PackageRepository
             'status'              => (string) $row['status'],
             'created_by_user_id'  => (int) $row['created_by_user_id'],
             'metadata'            => $this->decodeJson($row['metadata'] ?? null),
+            // Where the package was created (null before the stamp existed), and whether the
+            // opt-in server-side driver advances it. Both are new keys; the others are unchanged.
+            'origin'              => $this->decodeJson($row['origin'] ?? null),
+            'auto_advance'        => (int) ($row['auto_advance'] ?? 0) === 1,
             'created_at'          => (string) $row['created_at'],
             'updated_at'          => $row['updated_at'] ?? null,
             'finished_at'         => $row['finished_at'] ?? null,

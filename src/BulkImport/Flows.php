@@ -31,13 +31,14 @@ final class Flows
     public const BUNDLE = 'bundle';
 
     /**
-     * Every flow the importer can stage.
+     * Every flow the importer can stage: the five shipped flows, then the flows that
+     * were registered with FlowRegistry.
      *
      * @return list<string>
      */
     public static function all(): array
     {
-        return [self::MEMBER, self::INDIVIDUAL, self::ORG, self::BUNDLE, self::CHEQUE];
+        return array_merge([self::MEMBER, self::INDIVIDUAL, self::ORG, self::BUNDLE, self::CHEQUE], FlowRegistry::keys());
     }
 
     /**
@@ -48,7 +49,7 @@ final class Flows
      */
     public static function packageImportFlows(): array
     {
-        return [self::MEMBER, self::INDIVIDUAL, self::ORG, self::BUNDLE];
+        return array_merge([self::MEMBER, self::INDIVIDUAL, self::ORG, self::BUNDLE], FlowRegistry::packageKeys());
     }
 
     public static function isPackageImportFlow(string $flow): bool
